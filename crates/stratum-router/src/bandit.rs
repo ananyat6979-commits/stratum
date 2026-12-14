@@ -277,15 +277,15 @@ mod tests {
         let arm = LinUcbArm::new();
         assert_eq!(arm.n_pulls, 0);
         // A should be identity
-        for i in 0..D {
-            for j in 0..D {
+        for (i, row) in arm.a.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
                 let expected = if i == j { 1.0 } else { 0.0 };
-                assert!((arm.a[i][j] - expected).abs() < 1e-10);
+                assert!((*value - expected).abs() < 1e-10);
             }
         }
         // b should be zero
-        for i in 0..D {
-            assert_eq!(arm.b[i], 0.0);
+        for value in &arm.b {
+            assert_eq!(*value, 0.0);
         }
     }
 

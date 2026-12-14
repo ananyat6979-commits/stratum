@@ -471,7 +471,10 @@ mod tests {
         assert!(!path.exists());
         let result = AppendOnlyEventLog::open_existing(&path, "node-0");
         assert!(matches!(result, Err(EventLogError::LogNotFound(_))));
-        assert!(!path.exists(), "open_existing must not create a file on failure");
+        assert!(
+            !path.exists(),
+            "open_existing must not create a file on failure"
+        );
     }
 
     #[test]

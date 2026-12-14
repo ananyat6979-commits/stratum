@@ -87,7 +87,12 @@ impl AppState {
         event_log_path: impl AsRef<std::path::Path>,
         workers: Vec<WorkerSpec>,
     ) -> Self {
-        Self::with_rate_limiter(node_id, event_log_path, workers, RateLimiter::with_defaults())
+        Self::with_rate_limiter(
+            node_id,
+            event_log_path,
+            workers,
+            RateLimiter::with_defaults(),
+        )
     }
 
     /// Same as [`AppState::new`], but with an explicit [`RateLimiter`]

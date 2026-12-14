@@ -267,7 +267,10 @@ pub fn route_and_log(
         strategy_name: strategy.strategy_name().to_string(),
         reason: decision.reason.clone(),
         oracle_cache_hit_prob: decision.oracle_snapshot.as_ref().map(|s| s.cache_hit_prob),
-        oracle_predicted_latency_ms: decision.oracle_snapshot.as_ref().map(|s| s.predicted_latency_ms),
+        oracle_predicted_latency_ms: decision
+            .oracle_snapshot
+            .as_ref()
+            .map(|s| s.predicted_latency_ms),
         oracle_sla_affinity: decision.oracle_snapshot.as_ref().map(|s| s.sla_affinity),
         oracle_kv_pressure: decision.oracle_snapshot.as_ref().map(|s| s.kv_pressure),
         oracle_n_observations: decision.oracle_snapshot.as_ref().map(|s| s.n_observations),
@@ -425,7 +428,7 @@ mod tests {
         assert!(payload.routing_score > 0.0);
     }
 
-        #[test]
+    #[test]
     fn round_robin_decisions_have_no_oracle_snapshot() {
         let log_path = std::env::temp_dir().join(format!(
             "stratum-router-oracle-test-{}.redb",

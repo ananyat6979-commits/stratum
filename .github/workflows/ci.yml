@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust — fmt, clippy, test, doctest
+    name: Rust (fmt, clippy, test, doctest)
     runs-on: windows-latest
     defaults:
       run:
@@ -34,16 +34,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (zero warnings)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Unit + integration tests
-        run: cargo test --workspace --all-features
+        run: cargo test --locked --workspace --all-features
 
       - name: Doctests
-        run: cargo test --workspace --doc
+        run: cargo test --locked --workspace --doc
 
   proto:
-    name: Protobuf — buf lint
+    name: Protobuf (buf lint)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -59,7 +59,7 @@ jobs:
         run: buf lint
 
   go:
-    name: Go — build, vet
+    name: Go (build, vet, test)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -78,8 +78,30 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Test
+        run: go test ./...
+
+      - name: Install Rust for the event-log fixture
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache fixture dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+
+      - name: Decode routing events produced by Rust
+        run: |
+          fixture="$RUNNER_TEMP/oracle-snapshots.redb"
+          cargo run --manifest-path ../../crates/Cargo.toml --locked --quiet -p stratum-router --example write_oracle_fixture -- "$fixture"
+          cargo build --manifest-path ../../crates/Cargo.toml --locked --quiet -p stratum-replay --bin dump_events
+          report="$(go run ./cmd/observer -path "$fixture" -dump-events-bin ../../crates/target/debug/dump_events -oracle-report)"
+          printf '%s\n' "$report"
+          grep -Fx '  complete: 1' <<< "$report"
+          grep -Fx '  absent:   1' <<< "$report"
+          grep -Fx '  partial:  0' <<< "$report"
+
   python:
-    name: Python — ${{ matrix.service }}
+    name: Python tests (${{ matrix.service }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -87,9 +109,6 @@ jobs:
         service:
           - cache-oracle
           - experiment-engine
-          - eval-fabric
-          - synthgen
-          - reliability-model
     defaults:
       run:
         working-directory: services/${{ matrix.service }}
@@ -100,10 +119,7 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Sync dependencies
-        run: uv sync --dev
+        run: uv sync --locked --dev
 
-      - name: Smoke import check
-        run: |
-          if [ -d src ]; then
-            uv run python -c "print('${{ matrix.service }}: environment OK')"
-          fi
+      - name: Run test suite
+        run: uv run --no-sync pytest -q

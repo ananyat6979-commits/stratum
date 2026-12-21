@@ -60,11 +60,11 @@ import (
 //	    pub payload: Vec<u8>,
 //	}
 type ReplayEvent struct {
-	LamportTs      uint64
-	EventID        [16]byte // u128, little-endian, as raw bytes, see readU128
-	DependencyIDs  [][16]byte
-	EmitterNodeID  string
-	Payload        []byte
+	LamportTs     uint64
+	EventID       [16]byte // u128, little-endian, as raw bytes, see readU128
+	DependencyIDs [][16]byte
+	EmitterNodeID string
+	Payload       []byte
 }
 
 type byteReader struct {
@@ -171,7 +171,7 @@ func (br *byteReader) readString() string {
 }
 
 // DecodeReplayEvent decodes one bincode-encoded ReplayEvent from r.
-// Field order MUST match event_log.rs's ReplayEvent struct exactly 
+// Field order MUST match event_log.rs's ReplayEvent struct exactly
 // see this file's package doc comment.
 func DecodeReplayEvent(r io.Reader) (ReplayEvent, error) {
 	br := &byteReader{r: bufio.NewReader(r)}
@@ -263,7 +263,21 @@ type RoutingDecisionPayload struct {
 // all five come from the same Option<OracleSnapshot>, so they are
 // always all-Some or all-None together, never a partial mix).
 func (p RoutingDecisionPayload) HasOracleSnapshot() bool {
-	return p.OracleCacheHitProb != nil
+	return p.OracleCacheHitProb != nil &&
+		p.OraclePredictedLatencyMs != nil &&
+		p.OracleSLAAffinity != nil &&
+		p.OracleKVPressure != nil &&
+		p.OracleNObservations != nil
+}
+
+// HasPartialOracleSnapshot reports when some but not all snapshot fields are present.
+func (p RoutingDecisionPayload) HasPartialOracleSnapshot() bool {
+	anyField := p.OracleCacheHitProb != nil ||
+		p.OraclePredictedLatencyMs != nil ||
+		p.OracleSLAAffinity != nil ||
+		p.OracleKVPressure != nil ||
+		p.OracleNObservations != nil
+	return anyField && !p.HasOracleSnapshot()
 }
 
 func (br *byteReader) readOptionTag() bool {

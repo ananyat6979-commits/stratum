@@ -2,20 +2,9 @@
 //
 // SCOPE, STATED HONESTLY
 // =======================
-// This is Path A of a two-part plan (see docs/SCOPE.md): observability
-// over the event log exactly as it is TODAY, not the full causal
-// observability RFC-001 describes. RFC-001's CausalDecisionEvent proto
-// (with OracleStateSnapshot, bandit weights, full request lifecycle)
-// was never implemented, what actually exists, and what this
-// service actually consumes, is stratum-router's much smaller
-// RoutingDecisionPayload (replay_key, selected_worker_id,
-// routing_score, strategy_name, reason), confirmed against the real
-// source before writing this (crates/stratum-router/src/router.rs).
-// Path B, extending RoutingDecisionPayload with an oracle state
-// snapshot closer to RFC-001's original design, is a separate,
-// later piece of work, not done here, this service is built to
-// keep working unchanged once that lands, since it decodes payload
-// fields it knows about and ignores anything it doesn't recognize.
+// The observer reads RoutingDecisionPayload from the event log. A scored
+// semantic decision can include a snapshot of the selected worker's signals.
+// RFC-001 describes a broader request lifecycle and more routing context.
 //
 // WHAT THIS DOES
 // ================
@@ -56,6 +45,7 @@ func main() {
 		"path to the stratum-replay crate directory (used only when "+
 			"-dump-events-bin is not set)",
 	)
+	oracleReport := flag.Bool("oracle-report", false, "include oracle snapshot coverage for decoded routing decisions")
 	flag.Parse()
 
 	if *eventLogPath == "" {
@@ -71,6 +61,9 @@ func main() {
 
 	report := summarize(events)
 	report.Print(os.Stdout)
+	if *oracleReport {
+		report.PrintOracleCoverage(os.Stdout)
+	}
 }
 
 // readAllEvents runs dump_events (either a pre-built binary, or via
@@ -164,10 +157,13 @@ func (s *sliceReaderMain) Read(p []byte) (int, error) {
 
 // Report is the summary this service produces from a real event log.
 type Report struct {
-	TotalEvents             int
-	UndecodableAsRouting    int
-	RoutingDecisionsByWorker map[string]int
+	TotalEvents                int
+	UndecodableAsRouting       int
+	RoutingDecisionsByWorker   map[string]int
 	RoutingDecisionsByStrategy map[string]int
+	WithOracleSnapshot         int
+	WithoutOracleSnapshot      int
+	PartialOracleSnapshot      int
 }
 
 func summarize(events []eventlog.ReplayEvent) Report {
@@ -189,6 +185,14 @@ func summarize(events []eventlog.ReplayEvent) Report {
 		}
 		report.RoutingDecisionsByWorker[payload.SelectedWorkerID]++
 		report.RoutingDecisionsByStrategy[payload.StrategyName]++
+		switch {
+		case payload.HasOracleSnapshot():
+			report.WithOracleSnapshot++
+		case payload.HasPartialOracleSnapshot():
+			report.PartialOracleSnapshot++
+		default:
+			report.WithoutOracleSnapshot++
+		}
 	}
 
 	return report
@@ -203,6 +207,14 @@ func (r Report) Print(w io.Writer) {
 	printSortedCounts(w, r.RoutingDecisionsByWorker)
 	fmt.Fprintf(w, "\nrouting decisions by strategy:\n")
 	printSortedCounts(w, r.RoutingDecisionsByStrategy)
+}
+
+// PrintOracleCoverage reports coverage among decoded routing decisions.
+func (r Report) PrintOracleCoverage(w io.Writer) {
+	fmt.Fprintln(w, "\noracle snapshots in decoded routing decisions:")
+	fmt.Fprintf(w, "  complete: %d\n", r.WithOracleSnapshot)
+	fmt.Fprintf(w, "  absent:   %d\n", r.WithoutOracleSnapshot)
+	fmt.Fprintf(w, "  partial:  %d\n", r.PartialOracleSnapshot)
 }
 
 func printSortedCounts(w io.Writer, counts map[string]int) {

@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   rust-audit:
-    name: Rust — cargo audit
+    name: Rust (cargo audit)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -40,7 +40,7 @@ jobs:
         run: cargo audit
 
   go-vuln:
-    name: Go — govulncheck
+    name: Go (govulncheck)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -60,7 +60,7 @@ jobs:
         run: govulncheck ./...
 
   python-audit:
-    name: Python — pip-audit (${{ matrix.service }})
+    name: Python dependency audit (${{ matrix.service }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -81,10 +81,14 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Sync dependencies
-        run: uv sync --dev
-
-      - name: Install pip-audit
-        run: uv pip install pip-audit
+        run: |
+          if [ -f uv.lock ]; then
+            uv sync --locked --dev
+          else
+            uv sync --dev
+          fi
 
       - name: Audit installed dependencies against PyPI advisory database
-        run: v run pip-audit --strict || true
+        run: |
+          site_packages="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          uv tool run pip-audit --strict --skip-editable --path "$site_packages"

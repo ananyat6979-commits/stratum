@@ -83,12 +83,12 @@ jobs:
       - name: Sync dependencies
         run: |
           if [ -f uv.lock ]; then
-            uv sync --locked --dev
+            uv sync --locked --dev --no-install-project
           else
-            uv sync --dev
+            uv sync --dev --no-install-project
           fi
 
       - name: Audit installed dependencies against PyPI advisory database
         run: |
           site_packages="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
-          uv tool run pip-audit --strict --skip-editable --path "$site_packages"
+          uv tool run pip-audit --strict --path "$site_packages"

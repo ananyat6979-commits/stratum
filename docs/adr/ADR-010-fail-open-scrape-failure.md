@@ -57,6 +57,12 @@ successful response with zero models loaded, still correctly reports
 confirm the fix does not overcorrect and start treating real idle
 readings as failures.
 
+**Amended 2026-12-22.** A failed scrape is still reported as maximum
+pressure, but it no longer updates the predictor. Counting failures as
+observations made a dead worker look warmed up after five of them. A vLLM
+reply without a usable cache metric is now also a failed scrape. It used to
+read as 0.0.
+
 ## Consequences
 
 A worker that goes offline during operation will now be correctly

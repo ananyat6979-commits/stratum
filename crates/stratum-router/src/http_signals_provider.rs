@@ -14,6 +14,11 @@
 //! a fail-open: a dead cache-oracle degrades routing quality, it does not
 //! cause routing errors or block requests.
 //!
+//! # Registration
+//! The oracle only measures workers it has been told about, and it forgets
+//! them when it restarts. After each poll, any of this gateway's workers that
+//! is missing from the reply is registered again.
+//!
 //! # Honesty about placeholder signals (ADR-007, api.py docstring)
 //! Only kv_pressure has a real producer today. cache_hit_prob,
 //! predicted_latency_ms, and sla_affinity are cache-oracle-side
@@ -27,8 +32,9 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::router::WorkerSpec;
 use crate::scoring::RoutingSignals;
-use crate::semantic_router::{WorkerOracleSignals, WorkerSignalsProvider};
+use crate::semantic_router::{WorkerOracleSignals, WorkerSignalsProvider, MIN_ORACLE_PULLS};
 
 /// Wire format matching cache-oracle's WorkerSignalsResponse (api.py).
 #[derive(Debug, Clone, Deserialize)]
@@ -82,6 +88,7 @@ impl HttpSignalsProvider {
     ///
     /// # Arguments
     /// * `base_url` - cache-oracle's base URL, e.g. "http://127.0.0.1:8001"
+    /// * `workers` - the workers the oracle should measure
     /// * `poll_interval` - how often to fetch /signals
     /// * `max_staleness` - if the cache is older than this, signals_for_workers
     ///   reports all workers as unwarmed (n_observations=0) rather than
@@ -90,6 +97,7 @@ impl HttpSignalsProvider {
     /// Must be called from within a Tokio runtime (spawns a background task).
     pub fn new(
         base_url: impl Into<String>,
+        workers: Vec<WorkerSpec>,
         poll_interval: Duration,
         max_staleness: Duration,
     ) -> Self {
@@ -100,11 +108,45 @@ impl HttpSignalsProvider {
         tokio::spawn(async move {
             let client = reqwest::Client::new();
             let signals_url = format!("{base_url}/signals");
+            let register_url = format!("{base_url}/workers/register");
+            let mut was_warm: Option<bool> = None;
 
             // Do not retain the provider across a network wait or sleep.
             while poll_cache.strong_count() > 0 {
                 match Self::fetch_once(&client, &signals_url, max_staleness).await {
                     Ok(snapshot) => {
+                        let is_warm = snapshot
+                            .workers
+                            .iter()
+                            .any(|w| w.n_observations >= MIN_ORACLE_PULLS);
+                        if was_warm != Some(is_warm) {
+                            was_warm = Some(is_warm);
+                            if is_warm {
+                                tracing::info!("cache-oracle is warm, scored routing is active");
+                            } else {
+                                tracing::warn!(
+                                    "cache-oracle has too few measurements, routing is round-robin"
+                                );
+                            }
+                        }
+                        for worker in &workers {
+                            if snapshot
+                                .workers
+                                .iter()
+                                .any(|w| w.worker_id == worker.worker_id)
+                            {
+                                continue;
+                            }
+                            if let Err(e) =
+                                Self::register(&client, &register_url, worker, max_staleness).await
+                            {
+                                tracing::warn!(
+                                    error = %e,
+                                    stratum.worker_id = %worker.worker_id,
+                                    "cache-oracle registration failed, retrying after the next poll"
+                                );
+                            }
+                        }
                         let by_worker_id = snapshot
                             .workers
                             .into_iter()
@@ -153,6 +195,27 @@ impl HttpSignalsProvider {
             cache,
             max_staleness,
         }
+    }
+
+    /// Only Ollama workers can be dispatched to, so the backend type is fixed.
+    async fn register(
+        client: &reqwest::Client,
+        url: &str,
+        worker: &WorkerSpec,
+        timeout: Duration,
+    ) -> Result<(), reqwest::Error> {
+        client
+            .post(url)
+            .timeout(timeout)
+            .json(&serde_json::json!({
+                "worker_id": worker.worker_id,
+                "address": worker.address,
+                "backend_type": "ollama",
+            }))
+            .send()
+            .await?
+            .error_for_status()
+            .map(|_| ())
     }
 
     async fn fetch_once(
@@ -300,12 +363,90 @@ mod tests {
     async fn poller_does_not_keep_a_discarded_cache_alive() {
         let provider = HttpSignalsProvider::new(
             "http://127.0.0.1:0",
+            vec![],
             Duration::from_secs(2),
             Duration::from_secs(10),
         );
         let cache = Arc::downgrade(&provider.cache);
         drop(provider);
         assert!(cache.upgrade().is_none());
+    }
+
+    /// Oracle stand-in: remembers registrations and reports each worker as warm.
+    async fn fake_oracle(
+        registered: Arc<RwLock<Vec<serde_json::Value>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{routing::get, routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reads = Arc::clone(&registered);
+        let app = Router::new()
+            .route(
+                "/signals",
+                get(move || async move {
+                    let workers: Vec<serde_json::Value> = reads
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .map(|w| {
+                            serde_json::json!({
+                                "worker_id": w["worker_id"], "kv_pressure": 0.25,
+                                "cache_hit_prob": 0.0, "predicted_latency_ms": 100.0,
+                                "sla_affinity": 0.5, "n_observations": MIN_ORACLE_PULLS,
+                                "cache_hit_prob_is_real": false,
+                                "latency_sla_signals_are_real": false,
+                            })
+                        })
+                        .collect();
+                    Json(serde_json::json!({"workers": workers, "scrape_interval_s": 15.0}))
+                }),
+            )
+            .route(
+                "/workers/register",
+                post(move |Json(worker): Json<serde_json::Value>| async move {
+                    registered.write().unwrap().push(worker);
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn workers_are_registered_and_registered_again_after_an_oracle_restart() {
+        let registered = Arc::new(RwLock::new(vec![]));
+        let (url, server) = fake_oracle(Arc::clone(&registered)).await;
+        let provider = HttpSignalsProvider::new(
+            url,
+            vec![WorkerSpec::new("worker-0", "http://127.0.0.1:11434")],
+            Duration::from_millis(5),
+            Duration::from_secs(10),
+        );
+        let warm = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while provider.signals_for_workers(&["worker-0"])[0].n_observations == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("signals arrive without manual registration");
+        };
+
+        warm().await;
+        assert_eq!(registered.read().unwrap().len(), 1, "registered only once");
+        assert_eq!(
+            registered.read().unwrap()[0],
+            serde_json::json!({
+                "worker_id": "worker-0",
+                "address": "http://127.0.0.1:11434",
+                "backend_type": "ollama",
+            })
+        );
+
+        registered.write().unwrap().clear();
+        provider.cache.write().unwrap().by_worker_id.clear();
+        warm().await;
+        assert_eq!(registered.read().unwrap().len(), 1);
+        server.abort();
     }
 
     #[test]

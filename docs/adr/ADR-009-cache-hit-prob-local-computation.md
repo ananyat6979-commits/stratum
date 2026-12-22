@@ -1,6 +1,6 @@
 # ADR-009: cache_hit_prob Is Computed Locally in Rust, Never Over HTTP
 
-**Status**: Accepted
+**Status**: Accepted. The similarity method is superseded by [ADR-013](ADR-013-prefix-block-matching.md)
 **Date**: 2026-07-06
 **Deciders**: Project owner
 

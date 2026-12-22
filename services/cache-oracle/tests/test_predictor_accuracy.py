@@ -52,6 +52,13 @@ class TestTrendDetection:
         # should push prediction above current level
         assert predicted >= current - 0.05  # allow small tolerance
 
+    def test_zero_horizon_is_not_replaced_by_the_default(self):
+        p = KvPressurePredictor()
+        for i in range(10):
+            p.update(0.05 * i)
+        assert p.predict(horizon_ms=0) < p.predict(horizon_ms=100)
+        assert p.predict() == p.predict(horizon_ms=100)
+
     def test_stable_utilization_predicts_similar_value(self):
         p = KvPressurePredictor(alpha=0.3, beta=0.1)
         for _ in range(10):

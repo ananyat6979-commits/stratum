@@ -22,10 +22,9 @@
 //! # Relationship to stratum-gateway rate limiter
 //! The gateway's rate limiter (rate_limit.rs) controls ingress rate —
 //! how many requests per second enter STRATUM at all.
-//! The router's backpressure controls queueing at the worker tier —
-//! how many requests are in-flight to workers simultaneously.
-//! These are complementary: the gateway limits arrival rate,
-//! the router limits concurrency.
+//! These buckets are a second rate limit, checked per class before routing.
+//! Neither one bounds concurrency. The gateway caps unfinished requests per
+//! worker separately, see `WorkerRegistry::workers_with_capacity`.
 
 use std::sync::Mutex;
 use std::time::Instant;

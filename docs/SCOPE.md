@@ -24,7 +24,7 @@ removal list and reasoning.
 | `stratum-router` | Round-robin and semantic strategies, stable registry order and per-worker signals. | [Router tests](../crates/stratum-router/src) and [the cross-language fixture](../ARCHITECTURE.md#reproduce-snapshot-coverage-locally). |
 | `stratum-replay` event log | Ordered redb records, clock recovery on reopen, range queries and streamed export. | [Storage tests](../crates/stratum-replay/src/event_log.rs) |
 | `stratum-replay` replay test | Matches the round-robin sequence given the same initial counter, ordered workers and call order. | [Replay tests](../crates/stratum-replay/tests/replay_determinism.rs) |
-| `cache-oracle` | Real FastAPI service: KV-pressure prediction (Holt-Winters), FAISS-backed cache-hit indexing, worker registration API | 41 tests, verified by live execution, `faiss-cpu` confirmed building cleanly |
+| `cache-oracle` | Real FastAPI service: KV-pressure smoothing (Holt-Winters) and a worker registration API. Prefix reuse is estimated in the router | [Service tests](../services/cache-oracle/tests) |
 
 | `experiment-engine`: mSPRT core | `MSPRTConfig`/`MSPRTState`, the closed-form mixture-prior sequential test (Johari/Pekelis/Walsh 2015, Robbins 1970). O(1) per-observation update. Type-I error control (Ville's inequality) empirically confirmed via Monte Carlo, not just formula-verified: three alpha levels plus one alternate tau, each checked against both the proven Ville ceiling (hard, non-negotiable) and a directly measured asymptotic rate (soft, informational). All three alpha levels' expected rates are now directly measured, not assumed: alpha=0.05 -> 0.036, alpha=0.10 -> 0.0696, alpha=0.01 -> 0.009. All three initially shipped as unverified placeholders equal to alpha itself; two were wrong on first honest measurement and caught by the test itself, not assumed correct. The tau=4.0 case still checks only the hard Ville ceiling, no direct rate measurement exists for that configuration. | 25 tests, ~16 minutes full run (5000-simulation Monte Carlo per configuration, this is real computational cost, not a fast unit-test suite, run deliberately, not on every casual change) |
 | `experiment-engine`: AIPW estimator | `estimate_ate()`, augmented inverse propensity weighting for the average treatment effect (Robins/Rotnitzky/Zhao 1994). The actual "doubly robust" claim, unbiased when either the propensity model or the outcome model is misspecified, not just when both are correct, empirically confirmed via Monte Carlo across both misspecification scenarios independently, plus a bias-detection sanity check confirming the test suite has real power to catch a violation. Both misspecification scenarios passed on the first honest measurement, no tolerance adjustment needed. | 13 tests (9 in test_estimator.py: 3 validation, 3 formula, 3 standard-error, all written in the same original commit, none pre-existing; 4 Monte Carlo double-robustness tests). Combined experiment-engine suite: 55 tests total (25 mSPRT + 17 Experiment + 13 estimator), independently re-collected and confirmed via `pytest --collect-only` against a fresh checkout, not carried forward from an earlier miscount. |
@@ -33,8 +33,9 @@ removal list and reasoning.
 ## What replay establishes
 
 Round-robin maintains a counter. A fresh router reproduces worker choices when
-the initial counter, worker order and request sequence match. Concurrent
-requests can reach the log in a different order from their routing calls.
+the initial counter, worker order and request sequence match. Each choice is
+made while holding the log's write lock, so log order is routing order even
+under concurrent requests.
 An arbitrary slice of a live log cannot establish that initial state.
 
 The current routing payload records the replay key, selected worker, score,

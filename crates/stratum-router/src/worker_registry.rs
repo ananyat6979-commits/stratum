@@ -12,15 +12,21 @@
 //! Degraded workers remain routable. Affinity requires a healthy worker.
 //! Unavailable workers are excluded from routing until they recover.
 //!
-//! The gateway records dispatch outcomes. An unavailable worker cannot
-//! receive another dispatch, so recovery needs an explicit health update
-//! or registry recreation. The gateway has no background health probe.
+//! The gateway records dispatch outcomes. An unavailable worker receives no
+//! dispatch, so the gateway probes it in the background and readmits it as
+//! Degraded once it answers. A real completion then restores Healthy.
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::router::WorkerSpec;
+
+/// Consecutive failures at which a worker becomes Degraded.
+const DEGRADED_AFTER_FAILURES: u32 = 3;
+/// Consecutive failures at which a worker becomes Unavailable.
+const UNAVAILABLE_AFTER_FAILURES: u32 = 10;
 
 /// Health state of a single worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +67,18 @@ pub struct WorkerEntry {
     /// Consecutive routing failures since last success.
     /// Used for implicit health degradation.
     pub consecutive_failures: u32,
+    /// Requests dispatched to this worker that have not finished.
+    in_flight: Arc<AtomicUsize>,
+}
+
+/// Counts one dispatched request until dropped, including on cancellation.
+#[derive(Debug)]
+pub struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl WorkerEntry {
@@ -72,6 +90,7 @@ impl WorkerEntry {
             registered_at: now,
             last_health_update: now,
             consecutive_failures: 0,
+            in_flight: Arc::default(),
         }
     }
 
@@ -105,9 +124,9 @@ impl WorkerEntry {
     /// - 10 consecutive failures → Unavailable
     pub fn record_failure(&mut self) {
         self.consecutive_failures += 1;
-        let new_health = if self.consecutive_failures >= 10 {
+        let new_health = if self.consecutive_failures >= UNAVAILABLE_AFTER_FAILURES {
             WorkerHealth::Unavailable
-        } else if self.consecutive_failures >= 3 {
+        } else if self.consecutive_failures >= DEGRADED_AFTER_FAILURES {
             WorkerHealth::Degraded
         } else {
             self.health
@@ -161,6 +180,63 @@ impl WorkerRegistry {
             .filter(|e| e.health.is_routable())
             .map(|e| e.spec.clone())
             .collect()
+    }
+
+    /// Return the routable workers with fewer than `max_in_flight` unfinished
+    /// dispatches, in worker ID order.
+    pub fn workers_with_capacity(&self, max_in_flight: usize) -> Vec<WorkerSpec> {
+        let workers = self.workers.read().unwrap();
+        workers
+            .values()
+            .filter(|e| {
+                e.health.is_routable() && e.in_flight.load(Ordering::Relaxed) < max_in_flight
+            })
+            .map(|e| e.spec.clone())
+            .collect()
+    }
+
+    /// Count a dispatch to this worker until the returned guard is dropped.
+    pub fn track_dispatch(&self, worker_id: &str) -> Option<InFlightGuard> {
+        let workers = self.workers.read().unwrap();
+        workers.get(worker_id).map(|entry| {
+            entry.in_flight.fetch_add(1, Ordering::Relaxed);
+            InFlightGuard(Arc::clone(&entry.in_flight))
+        })
+    }
+
+    /// Unfinished dispatches to this worker, 0 if it is not registered.
+    pub fn in_flight(&self, worker_id: &str) -> usize {
+        let workers = self.workers.read().unwrap();
+        workers
+            .get(worker_id)
+            .map_or(0, |entry| entry.in_flight.load(Ordering::Relaxed))
+    }
+
+    /// Return the workers that need a recovery probe.
+    pub fn unavailable_workers(&self) -> Vec<WorkerSpec> {
+        let workers = self.workers.read().unwrap();
+        workers
+            .values()
+            .filter(|e| e.health == WorkerHealth::Unavailable)
+            .map(|e| e.spec.clone())
+            .collect()
+    }
+
+    /// Readmit an Unavailable worker as Degraded after a successful probe.
+    /// The failure count restarts at the Degraded threshold: answering a probe
+    /// is weaker evidence than completing a generation. `probed` must match
+    /// the current spec, so a probe of a replaced endpoint is ignored.
+    pub fn readmit(&self, probed: &WorkerSpec) -> bool {
+        let mut workers = self.workers.write().unwrap();
+        match workers.get_mut(&probed.worker_id) {
+            Some(entry) if entry.health == WorkerHealth::Unavailable && entry.spec == *probed => {
+                entry.health = WorkerHealth::Degraded;
+                entry.consecutive_failures = DEGRADED_AFTER_FAILURES;
+                entry.last_health_update = Instant::now();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Return all registered workers regardless of health state.
@@ -317,6 +393,41 @@ mod tests {
         let routable = registry.routable_workers();
         assert_eq!(routable.len(), 1);
         assert_eq!(routable[0].worker_id, "worker-1");
+    }
+
+    #[test]
+    fn in_flight_counts_until_the_guard_is_dropped() {
+        let registry = WorkerRegistry::new();
+        registry.register(spec("worker-0"));
+        let first = registry.track_dispatch("worker-0");
+        let second = registry.track_dispatch("worker-0");
+        assert_eq!(registry.in_flight("worker-0"), 2);
+        drop(first);
+        assert_eq!(registry.in_flight("worker-0"), 1);
+        drop(second);
+        assert_eq!(registry.in_flight("worker-0"), 0);
+        assert!(registry.track_dispatch("unknown").is_none());
+    }
+
+    #[test]
+    fn readmit_restores_only_the_probed_unavailable_endpoint() {
+        let registry = WorkerRegistry::new();
+        registry.register(spec("worker-0"));
+        assert!(!registry.readmit(&spec("worker-0")), "worker is Healthy");
+
+        for _ in 0..10 {
+            registry.record_failure("worker-0");
+        }
+        assert_eq!(registry.unavailable_workers(), vec![spec("worker-0")]);
+        let stale = WorkerSpec::new("worker-0", "127.0.0.1:1");
+        assert!(!registry.readmit(&stale), "endpoint has changed");
+
+        assert!(registry.readmit(&spec("worker-0")));
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Degraded));
+        for _ in 0..7 {
+            registry.record_failure("worker-0");
+        }
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Unavailable));
     }
 
     #[test]

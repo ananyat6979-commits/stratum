@@ -18,7 +18,7 @@
 //! handler uses the `Bytes` extractor and parses manually with
 //! `serde_json::from_slice`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -30,15 +30,62 @@ use axum::Router;
 use serde_json::json;
 
 use stratum_replay::event_log::AppendOnlyEventLog;
-use stratum_router::backpressure::BackpressureController;
+use stratum_router::backpressure::{BackpressureController, RouterSlaClass};
 use stratum_router::http_signals_provider::HttpSignalsProvider;
-use stratum_router::router::{route_and_log, RoundRobinRouter, RouterStrategy, WorkerSpec};
+use stratum_router::router::{
+    route_and_log, RoundRobinRouter, RouterError, RouterStrategy, RoutingDecision, WorkerSpec,
+};
 use stratum_router::semantic_router::SemanticRouter;
-use stratum_router::worker_registry::WorkerRegistry;
+use stratum_router::worker_registry::{InFlightGuard, WorkerRegistry};
 
 use crate::proto::{to_inference_request, OpenAiCompatRequest};
 use crate::rate_limit::RateLimiter;
-use crate::sla::assign_sla_class;
+use crate::sla::{assign_sla_class, SlaClass};
+
+/// How often unavailable workers are probed for recovery.
+const RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// A probe slower than this counts as no answer.
+const RECOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Unfinished requests allowed per worker unless the operator sets a limit.
+/// This is a safety bound, not a tuned value. The useful limit depends on how
+/// many requests the worker's backend runs at once.
+pub const DEFAULT_MAX_IN_FLIGHT_PER_WORKER: usize = 64;
+
+/// Probe Unavailable workers until the registry is dropped.
+async fn probe_unavailable_workers(
+    registry: Weak<WorkerRegistry>,
+    client: reqwest::Client,
+    interval: Duration,
+) {
+    loop {
+        tokio::time::sleep(interval).await;
+        // Do not keep the registry alive across a network wait.
+        let Some(unavailable) = registry.upgrade().map(|r| r.unavailable_workers()) else {
+            return;
+        };
+        for worker in unavailable {
+            // Ollama answers this route without loading a model.
+            let reply = client
+                .get(format!("{}/api/version", worker.address))
+                .timeout(RECOVERY_PROBE_TIMEOUT)
+                .send()
+                .await;
+            if !reply.is_ok_and(|r| r.status().is_success()) {
+                continue;
+            }
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            if registry.readmit(&worker) {
+                tracing::info!(
+                    stratum.worker_id = %worker.worker_id,
+                    "worker answered a recovery probe, readmitted as degraded"
+                );
+            }
+        }
+    }
+}
 
 /// Shared state injected into every request handler via Axum's `State`
 /// extractor. `Arc`-wrapped so cloning it per-request is cheap (refcount
@@ -74,6 +121,12 @@ pub struct AppState {
     /// `record_success`/`record_failure` are called from the dispatch
     /// path: see `handle_chat_completions`.
     pub worker_registry: Option<Arc<WorkerRegistry>>,
+    /// Unfinished requests allowed per registered worker. Unused when
+    /// `worker_registry` is `None`.
+    pub max_in_flight_per_worker: usize,
+    /// Held from reading worker load until the new request is counted, so
+    /// concurrent requests neither overshoot the limit nor score stale load.
+    dispatch_turn: Arc<Mutex<()>>,
     /// HTTP client used to dispatch requests to the routed worker.
     /// Constructed once and cloned (reqwest::Client is internally
     /// Arc-wrapped, so cloning is cheap) rather than built per-request,
@@ -114,15 +167,18 @@ impl AppState {
         workers: Vec<WorkerSpec>,
         rate_limiter: RateLimiter,
     ) -> Self {
-        let (event_log, worker_client) = Self::open_log_and_client(event_log_path);
+        let node_id = node_id.into();
+        let (event_log, worker_client) = Self::open_log_and_client(event_log_path, &node_id);
 
         Self {
             rate_limiter: Arc::new(rate_limiter),
-            node_id: node_id.into(),
+            node_id,
             router: Arc::new(RoundRobinRouter::new()),
             event_log: Arc::new(event_log),
             workers,
             worker_registry: None,
+            max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
+            dispatch_turn: Arc::default(),
             worker_client,
         }
     }
@@ -165,20 +221,26 @@ impl AppState {
         initial_workers: Vec<WorkerSpec>,
         cache_oracle_base_url: impl Into<String>,
     ) -> Self {
-        let (event_log, worker_client) = Self::open_log_and_client(&event_log_path);
+        let node_id = node_id.into();
+        let (event_log, worker_client) = Self::open_log_and_client(event_log_path, &node_id);
 
         let registry = Arc::new(WorkerRegistry::new());
         for worker in &initial_workers {
             registry.register(worker.clone());
         }
 
+        tokio::spawn(probe_unavailable_workers(
+            Arc::downgrade(&registry),
+            worker_client.clone(),
+            RECOVERY_PROBE_INTERVAL,
+        ));
+
         // Poll every 2s, treat signals older than 10s as stale (falls back
         // to neutral/unwarmed rather than serving data that may no longer
-        // be accurate). Matches the values already manually verified live
-        // against a running cache-oracle in stratum-router's manual
-        // verification binary (crates/stratum-router/src/main.rs).
+        // be accurate).
         let signals_provider = Arc::new(HttpSignalsProvider::new(
             cache_oracle_base_url,
+            initial_workers.clone(),
             Duration::from_secs(2),
             Duration::from_secs(10),
         ));
@@ -193,11 +255,13 @@ impl AppState {
 
         Self {
             rate_limiter: Arc::new(RateLimiter::with_defaults()),
-            node_id: node_id.into(),
+            node_id,
             router,
             event_log: Arc::new(event_log),
             workers: initial_workers,
             worker_registry: Some(registry),
+            max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
+            dispatch_turn: Arc::default(),
             worker_client,
         }
     }
@@ -208,8 +272,9 @@ impl AppState {
     /// error handling.
     fn open_log_and_client(
         event_log_path: impl AsRef<std::path::Path>,
+        node_id: &Arc<str>,
     ) -> (AppendOnlyEventLog, reqwest::Client) {
-        let event_log = AppendOnlyEventLog::open(event_log_path, "gateway-node-0")
+        let event_log = AppendOnlyEventLog::open(event_log_path, Arc::clone(node_id))
             .expect("failed to open event log, check the path is writable");
         // 120s, not 30s. Measured on real hardware: phi3:mini on this dev
         // machine (CPU-only inference, no GPU acceleration active per
@@ -260,6 +325,66 @@ fn now_ns() -> i64 {
 /// a safe fallback rather than a special error path.
 fn extract_auth_header(headers: &HeaderMap) -> Option<&str> {
     headers.get("authorization")?.to_str().ok()
+}
+
+fn to_router_sla_class(class: SlaClass) -> RouterSlaClass {
+    match class {
+        SlaClass::Realtime => RouterSlaClass::Realtime,
+        SlaClass::Interactive => RouterSlaClass::Interactive,
+        SlaClass::Batch => RouterSlaClass::Batch,
+    }
+}
+
+/// Whether a non-success worker status is evidence against the worker.
+/// Other 4xx replies, such as 404 for an unknown model, describe the client's
+/// request. Counting them would let one client exclude a healthy worker.
+fn is_worker_fault(status: StatusCode) -> bool {
+    status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+}
+
+/// Why no worker was selected for a request.
+#[derive(Debug)]
+enum SelectError {
+    /// Workers are healthy, but each one is at its in-flight limit.
+    AtCapacity,
+    Routing(RouterError),
+}
+
+/// Choose a worker, log the decision and count the request against the worker.
+///
+/// Blocks on a disk commit, so call it from a blocking thread.
+///
+/// ingress_event_id=0 for now, this gateway does not yet write a
+/// RequestIngressEvent to the log before routing (that's the full
+/// causal.proto RFC-001 wiring, not yet built here). Using 0 as a placeholder
+/// dependency means routing decisions in the event log currently have no real
+/// causal parent; this is a known simplification, not a correctness claim
+/// about causal chains.
+fn select_worker(
+    state: &AppState,
+    replay_key: &str,
+    prompt: &str,
+) -> Result<(RoutingDecision, Option<InFlightGuard>), SelectError> {
+    let route = |workers: &[WorkerSpec]| {
+        let router = state.router.as_ref();
+        route_and_log(router, replay_key, prompt, 0u128, workers, &state.event_log)
+            .map(|(decision, _event)| decision)
+            .map_err(SelectError::Routing)
+    };
+    let Some(registry) = &state.worker_registry else {
+        return Ok((route(&state.workers)?, None));
+    };
+
+    let _turn = state.dispatch_turn.lock().unwrap();
+    let workers = registry.workers_with_capacity(state.max_in_flight_per_worker);
+    if workers.is_empty() && !registry.routable_workers().is_empty() {
+        return Err(SelectError::AtCapacity);
+    }
+    let decision = route(&workers)?;
+    let in_flight = registry.track_dispatch(&decision.worker.worker_id);
+    Ok((decision, in_flight))
 }
 
 /// POST /v1/chat/completions
@@ -322,6 +447,21 @@ async fn handle_chat_completions(
             .into_response();
     }
 
+    if !state.router.admit(to_router_sla_class(sla_class)) {
+        tracing::warn!(
+            stratum.sla_class = %sla_class.as_str(),
+            "request rejected: router backpressure"
+        );
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "router is shedding load",
+                "sla_class": sla_class.as_str(),
+            })),
+        )
+            .into_response();
+    }
+
     let inference_request =
         to_inference_request(&body, &parsed, auth_header, now_ns(), &state.node_id);
 
@@ -339,45 +479,25 @@ async fn handle_chat_completions(
     // (the current default) ignores it entirely.
     let prompt_text = &inference_request.prompt;
 
-    // Effective worker list for this request: the health-filtered registry
-    // view when one is present (AppState::with_semantic_router), otherwise
-    // the static list every other constructor uses unchanged. This is the
-    // one place routing decisions and dispatch see different worker sets
-    // depending on which AppState constructor built this instance.
-    // From the semantic_vs_round_robin benchmark's bimodal latency
-    // investigation (closed, cause not found in application code, see
-    // docs/SCOPE.md's "Resolved" section). effective_workers_us was
-    // confirmed stable (4-6us) across both observed latency regimes,
-    // roughly two orders of magnitude too small to explain the ~100ms
-    // swing between clusters, ruling this out as the cause too.
-    let effective_workers_start = std::time::Instant::now();
-    let effective_workers: Vec<WorkerSpec> = match &state.worker_registry {
-        Some(registry) => registry.routable_workers(),
-        None => state.workers.clone(),
+    // The guard is held to the end of the handler, so a disconnected client is
+    // uncounted too.
+    let selection = {
+        let state = state.clone();
+        let replay_key = inference_request.replay_key.clone();
+        let prompt = prompt_text.clone();
+        tokio::task::spawn_blocking(move || select_worker(&state, &replay_key, &prompt)).await
     };
-    let effective_workers_us = effective_workers_start.elapsed().as_micros() as u64;
-    tracing::debug!(
-        stratum.effective_workers_us = effective_workers_us,
-        stratum.effective_workers_count = effective_workers.len(),
-        "effective workers computed"
-    );
-
-    // Route the request. ingress_event_id=0 for now, this gateway
-    // does not yet write a RequestIngressEvent to the log before routing
-    // (that's the full causal.proto RFC-001 wiring, not yet built here).
-    // Using 0 as a placeholder dependency means routing decisions in
-    // the event log currently have no real causal parent; this is a
-    // known simplification, not a correctness claim about causal chains.
-    let (routing_decision, _event) = match route_and_log(
-        state.router.as_ref(),
-        &inference_request.replay_key,
-        prompt_text,
-        0u128,
-        &effective_workers,
-        &state.event_log,
-    ) {
-        Ok(result) => result,
-        Err(e) => {
+    let (routing_decision, _in_flight) = match selection.expect("worker selection must not panic") {
+        Ok(selected) => selected,
+        Err(SelectError::AtCapacity) => {
+            tracing::warn!("request rejected: every worker is at its in-flight limit");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "every worker is at its in-flight limit" })),
+            )
+                .into_response();
+        }
+        Err(SelectError::Routing(e)) => {
             tracing::warn!(error = %e, "routing failed");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -481,8 +601,10 @@ async fn handle_chat_completions(
         }
         Ok(worker_response) => {
             let status = worker_response.status();
-            if let Some(registry) = &state.worker_registry {
-                registry.record_failure(&routing_decision.worker.worker_id);
+            if is_worker_fault(status) {
+                if let Some(registry) = &state.worker_registry {
+                    registry.record_failure(&routing_decision.worker.worker_id);
+                }
             }
             tracing::warn!(
                 stratum.replay_key = %inference_request.replay_key,
@@ -911,6 +1033,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decisions_are_logged_under_the_configured_node_id() {
+        let state = test_state_with_unreachable_worker();
+        let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
+        build_router(state.clone())
+            .oneshot(json_request(body, None))
+            .await
+            .expect("gateway response");
+        let events = state.event_log.load_all().expect("read event log");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].emitter_node_id, "test-node-0");
+    }
+
+    #[tokio::test]
     async fn rejects_nonpositive_token_limits_before_routing() {
         let state = test_state_with_unreachable_worker();
         for limit in [0, -1] {
@@ -926,6 +1061,224 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
         assert!(state.event_log.is_empty().unwrap());
+    }
+
+    #[tokio::test]
+    async fn exhausted_batch_backpressure_returns_429_and_admits_realtime() {
+        use stratum_router::backpressure::BucketConfig;
+        let bucket = |capacity| BucketConfig {
+            capacity,
+            refill_rate_per_sec: 0.0,
+        };
+        let mut state = test_state_with_semantic_router();
+        state.router = Arc::new(SemanticRouter::new(
+            Arc::clone(state.worker_registry.as_ref().expect("worker registry")),
+            Arc::new(stratum_router::semantic_router::MockSignalsProvider::neutral()),
+            Arc::new(BackpressureController::new(
+                bucket(1.0),
+                bucket(1.0),
+                bucket(0.0),
+            )),
+        ));
+        let body = r#"{"model":"phi3:mini","messages":[{"role":"user","content":"hi"}]}"#;
+
+        for (auth, expected) in [
+            (None, StatusCode::TOO_MANY_REQUESTS),
+            // Reaches dispatch, which fails because the fixture has no worker.
+            (Some("Bearer rt-abc"), StatusCode::BAD_GATEWAY),
+        ] {
+            let response = build_router(state.clone())
+                .oneshot(json_request(body, auth))
+                .await
+                .expect("gateway response");
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_log_commit_does_not_stall_other_tasks() {
+        let state = test_state_with_unreachable_worker();
+        let log = Arc::clone(&state.event_log);
+        let (locked, log_is_locked) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // Stand in for a slow disk by holding the log's write lock.
+        let holder = std::thread::spawn(move || {
+            log.append_with(1, vec![], || {
+                locked.send(()).expect("test is waiting");
+                released.recv().expect("test releases the log");
+                Ok::<_, stratum_replay::event_log::EventLogError>(((), vec![]))
+            })
+        });
+        log_is_locked.await.expect("log locked");
+
+        let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
+        let request = tokio::spawn(build_router(state).oneshot(json_request(body, None)));
+        // On this single thread, the timer can only fire if the request yields.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!request.is_finished());
+
+        release.send(()).expect("log holder is waiting");
+        let response = request.await.expect("request task").expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        holder.join().expect("log holder").expect("append");
+    }
+
+    #[tokio::test]
+    async fn requests_over_the_in_flight_limit_are_refused_until_one_finishes() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let (release_worker, arrived_worker) = (Arc::clone(&release), Arc::clone(&arrived));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local worker fixture");
+        let address = listener.local_addr().expect("worker fixture address");
+        let worker_app = Router::new().route(
+            "/api/generate",
+            post(move || {
+                let (release, arrived) = (Arc::clone(&release_worker), Arc::clone(&arrived_worker));
+                async move {
+                    arrived.notify_one();
+                    release.notified().await;
+                    r#"{"response":"hello","done":true}"#
+                }
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(listener, worker_app).await });
+        let log_path = std::env::temp_dir().join(format!(
+            "stratum-gateway-in-flight-{}.redb",
+            uuid::Uuid::new_v4()
+        ));
+        let mut state = AppState::with_semantic_router(
+            "test-node",
+            log_path,
+            vec![WorkerSpec::new("worker-0", format!("http://{address}"))],
+            "http://127.0.0.1:0",
+        );
+        state.max_in_flight_per_worker = 1;
+        let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
+        let send = || build_router(state.clone()).oneshot(json_request(body, None));
+
+        let first = tokio::spawn(send());
+        arrived.notified().await;
+        let refused = send().await.expect("gateway response");
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        release.notify_one();
+        let first = first.await.expect("first request").expect("response");
+        assert_eq!(first.status(), StatusCode::OK);
+
+        release.notify_one();
+        let after = send().await.expect("gateway response");
+        assert_eq!(after.status(), StatusCode::OK);
+        // A refused request is never routed, so only two decisions are logged.
+        assert_eq!(state.event_log.len().expect("log length"), 2);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn recovery_probe_readmits_a_worker_once_it_answers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use stratum_router::worker_registry::WorkerHealth;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local worker fixture");
+        let address = listener.local_addr().expect("worker fixture address");
+        let up = Arc::new(AtomicBool::new(false));
+        let up_in_worker = Arc::clone(&up);
+        let worker_app = Router::new().route(
+            "/api/version",
+            axum::routing::get(move || {
+                let up = up_in_worker.load(Ordering::Relaxed);
+                async move {
+                    if up {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(listener, worker_app).await });
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(WorkerSpec::new("worker-0", format!("http://{address}")));
+        registry.set_health("worker-0", WorkerHealth::Unavailable);
+        let probe = tokio::spawn(probe_unavailable_workers(
+            Arc::downgrade(&registry),
+            reqwest::Client::new(),
+            Duration::from_millis(10),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Unavailable));
+
+        up.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.health("worker-0") != Some(WorkerHealth::Degraded) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker readmitted after it answers");
+
+        drop(registry);
+        tokio::time::timeout(Duration::from_secs(5), probe)
+            .await
+            .expect("probe stops with the registry")
+            .expect("probe does not panic");
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn client_errors_leave_worker_healthy_while_server_errors_degrade_it() {
+        use stratum_router::worker_registry::WorkerHealth;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local worker fixture");
+        let address = listener.local_addr().expect("worker fixture address");
+        let worker_app = Router::new().route(
+            "/api/generate",
+            post(|Json(request): Json<serde_json::Value>| async move {
+                if request["model"] == "missing" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(listener, worker_app).await });
+        let log_path = std::env::temp_dir().join(format!(
+            "stratum-gateway-client-error-{}.redb",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::with_semantic_router(
+            "test-node",
+            &log_path,
+            vec![WorkerSpec::new("worker-0", format!("http://{address}"))],
+            "http://127.0.0.1:0",
+        );
+        let registry = state.worker_registry.as_ref().expect("worker registry");
+
+        for (model, requests, expected) in [
+            ("missing", 20, WorkerHealth::Healthy),
+            ("broken", 3, WorkerHealth::Degraded),
+        ] {
+            let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+            for _ in 0..requests {
+                let response = build_router(state.clone())
+                    .oneshot(json_request(&body.to_string(), None))
+                    .await
+                    .expect("gateway response");
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            }
+            assert_eq!(registry.health("worker-0"), Some(expected), "{model}");
+        }
+
+        worker.abort();
+        drop(state);
+        std::fs::remove_file(log_path).expect("remove temporary fixture log");
     }
 
     #[tokio::test]

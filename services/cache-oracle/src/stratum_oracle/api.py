@@ -19,10 +19,7 @@ cache_hit_prob is a (request, worker) pair signal, not worker-state,
 and cannot be honestly answered by a fixed-interval snapshot poll with
 no knowledge of the next request's content. It is computed locally
 and synchronously in stratum-router (crates/stratum-router/src/
-cache_hit_index.rs) instead. The Python CacheHitIndex/embedding.py in
-this service are a validated reference prototype (see their own
-module docstrings), not dead code awaiting integration, do not wire
-them into this endpoint.
+cache_hit_index.rs) instead.
 
 WHY POLLING, NOT REQUEST-RESPONSE PER ROUTING DECISION
 =========================================================

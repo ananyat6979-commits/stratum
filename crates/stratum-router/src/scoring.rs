@@ -17,9 +17,9 @@
 //! # Signal Definitions
 //!
 //! `cache_hit_probability`: estimated probability that routing this
-//! request to this worker will result in a KV cache hit. Computed by
-//! the cache oracle (Phase 3: FAISS IVF-PQ ANN search over request
-//! embeddings). Range: [0.0, 1.0].
+//! request to this worker will reuse its KV cache. Computed in this crate
+//! as the fraction of the prompt that matches a prefix the worker recently
+//! completed, see `cache_hit_index.rs`. Range: [0.0, 1.0].
 //!
 //! `predicted_latency_ms`: predicted end-to-end latency for this request
 //! on this worker, in milliseconds. Normalized to [0.0, 1.0] by dividing
@@ -39,7 +39,7 @@ use crate::router::WorkerSpec;
 #[derive(Debug, Clone, Copy)]
 pub struct RoutingSignals {
     /// Estimated KV cache hit probability for this request on this worker.
-    /// Computed by the cache oracle. 0.0 before the oracle is warmed up.
+    /// 0.0 when no recorded prefix matches.
     pub cache_hit_prob: f64,
 
     /// Predicted latency for this request on this worker, in milliseconds.
@@ -145,10 +145,18 @@ pub fn compute_score(signals: &RoutingSignals, weights: &ScoreWeights, max_laten
         + weights.pressure_avoidance * pressure_score
 }
 
+/// Score lost per in-flight request above the least loaded candidate. With
+/// equal weights an exact cache match is worth 0.25, or five extra requests,
+/// so a warm worker keeps its prompts without absorbing all traffic.
+const IN_FLIGHT_PENALTY: f64 = 0.05;
+
+/// Scores closer than this are ties.
+const TIE_TOLERANCE: f64 = 1e-9;
+
 /// Select the best worker from a set given per-worker signals.
 ///
-/// Returns the index of the selected worker in `workers`.
-/// Ties are broken by worker index (lower index wins) — deterministic.
+/// Returns the index of the selected worker in `workers`, ignoring load.
+/// Ties are broken by worker index (lower index wins), deterministic.
 ///
 /// Returns `None` if `workers` is empty.
 pub fn select_best_worker(
@@ -156,43 +164,50 @@ pub fn select_best_worker(
     signals: &[RoutingSignals],
     weights: &ScoreWeights,
 ) -> Option<usize> {
-    select_best_with_score(workers, signals, weights).map(|(index, _)| index)
+    let idle = vec![0; workers.len()];
+    best_candidates(workers, signals, &idle, weights).map(|(tied, _)| tied[0])
 }
 
-/// Return the score used for selection so the caller can log it directly.
-pub(crate) fn select_best_with_score(
+/// Return every worker tied for the best score, in index order, and that
+/// score. The list is never empty. The caller chooses how to break a tie.
+pub(crate) fn best_candidates(
     workers: &[WorkerSpec],
     signals: &[RoutingSignals],
+    in_flight: &[usize],
     weights: &ScoreWeights,
-) -> Option<(usize, f64)> {
+) -> Option<(Vec<usize>, f64)> {
     assert_eq!(
         workers.len(),
         signals.len(),
         "workers and signals must have the same length"
     );
+    assert_eq!(
+        workers.len(),
+        in_flight.len(),
+        "workers and in_flight must have the same length"
+    );
 
-    if workers.is_empty() {
-        return None;
-    }
-
+    let least_loaded = *in_flight.iter().min()?;
     let max_latency = signals
         .iter()
         .map(|s| s.predicted_latency_ms)
         .fold(f64::NEG_INFINITY, f64::max)
         .max(1.0); // guard against zero max_latency
 
-    let mut best_idx = 0;
-    let mut best_score = f64::NEG_INFINITY;
+    let scores: Vec<f64> = signals
+        .iter()
+        .zip(in_flight)
+        .map(|(signal, load)| {
+            compute_score(signal, weights, max_latency)
+                - IN_FLIGHT_PENALTY * (load - least_loaded) as f64
+        })
+        .collect();
+    let best = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let tied = (0..scores.len())
+        .filter(|&i| best - scores[i] <= TIE_TOLERANCE)
+        .collect();
 
-    for (i, signal) in signals.iter().enumerate() {
-        let score = compute_score(signal, weights, max_latency);
-        if score > best_score {
-            best_score = score;
-            best_idx = i;
-        }
-    }
-
-    Some((best_idx, best_score))
+    Some((tied, best))
 }
 
 #[cfg(test)]
@@ -204,16 +219,32 @@ mod tests {
     }
 
     #[test]
-    fn selection_returns_the_normalized_winning_score_and_first_tie() {
+    fn best_candidates_reports_the_normalized_score_and_every_tie() {
         let workers = [test_worker(0), test_worker(1), test_worker(2)];
         let mut signals = [RoutingSignals::neutral(); 3];
         signals[0].predicted_latency_ms = 40.0;
         signals[1].predicted_latency_ms = 10.0;
         signals[2].predicted_latency_ms = 10.0;
         let weights = ScoreWeights::new(0.0, 1.0, 0.0, 0.0);
-        let winner = select_best_with_score(&workers, &signals, &weights);
-        assert_eq!(winner, Some((1, 0.75)));
+        assert_eq!(
+            best_candidates(&workers, &signals, &[0; 3], &weights),
+            Some((vec![1, 2], 0.75))
+        );
         assert_eq!(select_best_worker(&workers, &signals, &weights), Some(1));
+    }
+
+    #[test]
+    fn load_overrides_an_exact_cache_match_after_five_extra_requests() {
+        let workers = [test_worker(0), test_worker(1)];
+        let mut signals = [RoutingSignals::neutral(); 2];
+        signals[0].cache_hit_prob = 1.0;
+        let pick = |load: [usize; 2]| {
+            best_candidates(&workers, &signals, &load, &ScoreWeights::equal()).map(|(tied, _)| tied)
+        };
+        assert_eq!(pick([4, 0]), Some(vec![0]));
+        assert_eq!(pick([5, 0]), Some(vec![0, 1]));
+        assert_eq!(pick([6, 0]), Some(vec![1]));
+        assert_eq!(pick([14, 10]), Some(vec![0]), "only the difference counts");
     }
 
     #[test]

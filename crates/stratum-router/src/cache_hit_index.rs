@@ -1,122 +1,100 @@
-//! Per-worker cache-hit prediction index. Rust port of
-//! services/cache-oracle/src/stratum_oracle/cache_hit_index.py.
+//! Per-worker index of prompt prefixes, used to estimate KV cache reuse.
 //!
-//! Lives in stratum-router (not cache-oracle) because cache_hit_prob
-//! is a (request, worker) pair signal that must be computed locally
-//! and synchronously at routing time, see embedding.rs's module
-//! doc for the full architectural reasoning. This is NOT reachable
-//! over HTTP; api.py's /signals endpoint permanently reports
-//! cache_hit_prob: 0.0, cache_hit_prob_is_real: false on the wire,
-//! and SemanticRouter overwrites that placeholder with this index's
-//! real local computation. See ADR-009.
+//! A backend can reuse cached state only for a prefix that matches exactly.
+//! Similar wording after a difference saves nothing. Prompts are therefore
+//! split into fixed blocks, and each block is identified by a hash of the
+//! prompt from its first byte to the end of that block. vLLM identifies its
+//! cached blocks the same way, by token.
 //!
-//! # Why brute-force linear scan, not an approximate index
-//! Same reasoning as ADR-008 (the Python reference's IndexFlatL2
-//! choice): at max_entries=200 per worker, a linear scan over 64-dim
-//! f32 vectors is sub-microsecond in Rust, there is no scale problem
-//! to solve with an approximate/compressed index structure. Building
-//! IVF-PQ-equivalent machinery here would be solving a problem that
-//! does not exist at this data volume. Revisit only if profiling
-//! against real request volume shows this scan is measurably load-bearing
-//! in the routing hot path, which is not expected below ~10,000 entries
-//! per worker (same trigger as ADR-008).
-//!
-//! # insert() is called after routing, never inside route()
-//! SemanticRouter::route() only calls query(). insert() is called by
-//! the caller (gateway or whatever dispatches the actual request)
-//! after a routing decision is made and the request is sent, this
-//! keeps route() itself free of any mutation, preserving its
-//! determinism and keeping the write path explicit and separate from
-//! the read (scoring) path.
+//! `SemanticRouter::route()` only calls `query()`. The gateway records a
+//! prompt with `insert()` after the worker completes it. See ADR-009 for why
+//! this signal is computed here, and ADR-013 for the matching rule.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::embedding::{cosine_similarity, embed, EMBEDDING_DIM};
+/// Bytes per block, about 16 tokens of English. A shorter shared prefix scores
+/// zero. vLLM's own blocks are larger (64 tokens by default), so there a match
+/// of only a few of these blocks may save nothing.
+pub const PREFIX_BLOCK_BYTES: usize = 64;
 
-pub const DEFAULT_MAX_ENTRIES: usize = 200;
+/// Blocks remembered per worker, about 256 KiB of prompt text. This does not
+/// track the backend's real capacity, which it does not report.
+pub const DEFAULT_MAX_BLOCKS: usize = 4096;
 
-/// Cosine similarity threshold above which a nearest-neighbor match is
-/// considered a likely cache hit.
-///
-/// CALIBRATION NOTE: the Python reference implementation's near-duplicate
-/// test ("What is 2+2?" vs "What is 2 + 2?") measures ~0.639 similarity
-/// under this embedding scheme, barely above this threshold. This means
-/// near-duplicate prompts differing by whitespace/punctuation have very
-/// little margin above the hit/no-hit cliff below. This threshold was
-/// NOT independently re-derived for the Rust port; it was carried over
-/// from the Python reference's empirical calibration since both use the
-/// same embedding algorithm (see embedding.rs's faithful-port comment).
-/// If the embedding logic ever diverges between the two, this threshold
-/// needs re-validation, not silent inheritance. See ADR-009.
-pub const SIMILARITY_HIT_THRESHOLD: f32 = 0.6;
+/// Yield one hash per full block, each covering the prompt up to that point.
+/// FNV-1a is fixed across processes, unlike the standard library's hasher. A
+/// collision can only change a score.
+fn prefix_hashes(prompt: &str) -> impl Iterator<Item = u64> + '_ {
+    prompt
+        .as_bytes()
+        .as_chunks::<PREFIX_BLOCK_BYTES>()
+        .0
+        .iter()
+        .scan(0xcbf29ce484222325, |hash: &mut u64, block| {
+            for byte in block {
+                *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+            }
+            Some(*hash)
+        })
+}
 
-/// Per-worker index of recently-routed prompt embeddings.
+/// Recently completed prompt prefixes for one worker, evicting the least
+/// recently used block.
 pub struct CacheHitIndex {
-    max_entries: usize,
-    entries: VecDeque<[f32; EMBEDDING_DIM]>,
+    max_blocks: usize,
+    clock: u64,
+    last_used: HashMap<u64, u64>,
+    by_age: BTreeMap<u64, u64>,
 }
 
 impl CacheHitIndex {
-    pub fn new(max_entries: usize) -> Self {
+    pub fn new(max_blocks: usize) -> Self {
         Self {
-            max_entries,
-            entries: VecDeque::with_capacity(max_entries),
+            max_blocks,
+            clock: 0,
+            last_used: HashMap::new(),
+            by_age: BTreeMap::new(),
         }
     }
 
     pub fn with_defaults() -> Self {
-        Self::new(DEFAULT_MAX_ENTRIES)
+        Self::new(DEFAULT_MAX_BLOCKS)
     }
 
-    /// Record that this prompt was routed to this worker.
-    ///
-    /// Evicts the oldest entry (FIFO) if at max_entries capacity.
-    /// Degenerate (empty/near-empty) prompts that embed to a zero
-    /// vector are silently not indexed, nothing meaningful to
-    /// compare against later.
+    /// Record a prompt this worker completed.
     pub fn insert(&mut self, prompt: &str) {
-        let vec = embed(prompt);
-        if vec.iter().all(|&x| x == 0.0) {
-            return;
+        let hashes: Vec<u64> = prefix_hashes(prompt).take(self.max_blocks).collect();
+        // The first block is stamped last. A block is useless once an earlier
+        // one is gone, so eviction must take the end of a prompt first.
+        for hash in hashes.into_iter().rev() {
+            self.clock += 1;
+            if let Some(previous) = self.last_used.insert(hash, self.clock) {
+                self.by_age.remove(&previous);
+            }
+            self.by_age.insert(self.clock, hash);
         }
-
-        if self.entries.len() >= self.max_entries {
-            self.entries.pop_front();
+        while self.last_used.len() > self.max_blocks {
+            let Some((_, oldest)) = self.by_age.pop_first() else {
+                break;
+            };
+            self.last_used.remove(&oldest);
         }
-        self.entries.push_back(vec);
     }
 
-    /// Estimate cache_hit_prob for a new prompt against this worker's
-    /// recently-routed prompt history.
-    ///
-    /// Returns a value in [0.0, 1.0]. 0.0 if the index is empty, the
-    /// query prompt is degenerate, or the best match's similarity is
-    /// below SIMILARITY_HIT_THRESHOLD.
-    pub fn query(&self, prompt: &str) -> f32 {
-        if self.entries.is_empty() {
+    /// Fraction of `prompt` covered by a remembered prefix, from 0.0 to 1.0.
+    pub fn query(&self, prompt: &str) -> f64 {
+        let matched = prefix_hashes(prompt)
+            .take_while(|hash| self.last_used.contains_key(hash))
+            .count();
+        if matched == 0 {
             return 0.0;
         }
-
-        let query_vec = embed(prompt);
-        if query_vec.iter().all(|&x| x == 0.0) {
-            return 0.0;
-        }
-
-        let best_similarity = self
-            .entries
-            .iter()
-            .map(|entry| cosine_similarity(&query_vec, entry))
-            .fold(f32::NEG_INFINITY, f32::max);
-
-        if best_similarity < SIMILARITY_HIT_THRESHOLD {
-            return 0.0;
-        }
-
-        best_similarity.clamp(0.0, 1.0)
+        (matched * PREFIX_BLOCK_BYTES) as f64 / prompt.len() as f64
     }
 
+    /// Number of blocks remembered.
     pub fn size(&self) -> usize {
-        self.entries.len()
+        self.last_used.len()
     }
 }
 
@@ -130,106 +108,84 @@ impl Default for CacheHitIndex {
 mod tests {
     use super::*;
 
-    #[test]
-    fn query_on_empty_index_returns_zero() {
-        let idx = CacheHitIndex::with_defaults();
-        assert_eq!(idx.query("any prompt"), 0.0);
+    fn text(block: char, blocks: usize) -> String {
+        block.to_string().repeat(blocks * PREFIX_BLOCK_BYTES)
     }
 
     #[test]
-    fn size_starts_at_zero() {
-        let idx = CacheHitIndex::with_defaults();
-        assert_eq!(idx.size(), 0);
+    fn a_shared_prefix_scores_by_the_fraction_it_covers() {
+        let mut index = CacheHitIndex::with_defaults();
+        index.insert(&(text('s', 3) + &text('a', 1)));
+        assert_eq!(index.query(&(text('s', 3) + &text('a', 1))), 1.0);
+        assert_eq!(index.query(&(text('s', 3) + &text('b', 1))), 0.75);
+        assert_eq!(index.query(&(text('s', 3) + &text('b', 9))), 0.25);
     }
 
     #[test]
-    fn querying_inserted_prompt_returns_high_probability() {
-        let mut idx = CacheHitIndex::with_defaults();
-        idx.insert("What is the capital of France?");
-        let prob = idx.query("What is the capital of France?");
-        assert!(prob > 0.9, "exact match should score near 1.0, got {prob}");
+    fn matching_text_after_a_different_start_scores_zero() {
+        let mut index = CacheHitIndex::with_defaults();
+        index.insert(&(text('a', 1) + &text('s', 8)));
+        assert_eq!(index.query(&(text('b', 1) + &text('s', 8))), 0.0);
+        assert_eq!(index.query(&text('s', 8)), 0.0);
     }
 
     #[test]
-    fn querying_similar_prompt_returns_moderate_probability() {
-        let mut idx = CacheHitIndex::with_defaults();
-        idx.insert("Explain how neural networks work");
-        let prob = idx.query("Explain how neural networks function");
-        assert!(
-            prob > 0.5,
-            "similar prompt should score above threshold, got {prob}"
-        );
+    fn unrelated_english_paragraphs_score_zero() {
+        let paragraphs = [
+            "The harbour was quiet at dawn, and the fishing boats had not yet left for the outer reef.",
+            "A balanced budget depends on revenue forecasts that hold up when interest rates change quickly.",
+            "To repot the fern, loosen the roots gently and use a mix that drains well after watering.",
+        ];
+        let mut index = CacheHitIndex::with_defaults();
+        index.insert(paragraphs[0]);
+        assert!(index.query(paragraphs[0]) > 0.0);
+        assert_eq!(index.query(paragraphs[1]), 0.0);
+        assert_eq!(index.query(paragraphs[2]), 0.0);
     }
 
     #[test]
-    fn querying_unrelated_prompt_returns_zero() {
-        let mut idx = CacheHitIndex::with_defaults();
-        idx.insert("What is the capital of France?");
-        let prob = idx.query("Write a recursive Fibonacci function in Rust");
-        assert_eq!(prob, 0.0, "unrelated prompt should score 0.0, got {prob}");
+    fn a_prompt_shorter_than_one_block_is_never_a_hit() {
+        let mut index = CacheHitIndex::with_defaults();
+        index.insert("What is 2+2?");
+        assert_eq!(index.size(), 0);
+        assert_eq!(index.query("What is 2+2?"), 0.0);
+        assert_eq!(index.query(""), 0.0);
     }
 
     #[test]
-    fn size_increments_on_insert() {
-        let mut idx = CacheHitIndex::with_defaults();
-        idx.insert("prompt one");
-        idx.insert("prompt two");
-        assert_eq!(idx.size(), 2);
+    fn eviction_drops_the_end_of_the_least_recent_prompt_first() {
+        let mut index = CacheHitIndex::new(4);
+        index.insert(&text('a', 3));
+        index.insert(&text('b', 2));
+        assert_eq!(index.size(), 4);
+        assert_eq!(index.query(&text('b', 2)), 1.0);
+        assert!((index.query(&text('a', 3)) - 2.0 / 3.0).abs() < 1e-9);
     }
 
     #[test]
-    fn multiple_entries_nearest_neighbor_is_correct() {
-        let mut idx = CacheHitIndex::with_defaults();
-        idx.insert("What is the capital of France?");
-        idx.insert("Write a Python sorting function");
-        idx.insert("Explain quantum entanglement");
-
-        let prob = idx.query("What is the capital city of France?");
-        assert!(prob > 0.5);
+    fn reusing_a_prompt_protects_it_from_eviction() {
+        let mut index = CacheHitIndex::new(2);
+        index.insert(&text('a', 1));
+        index.insert(&text('b', 1));
+        index.insert(&text('a', 1));
+        index.insert(&text('c', 1));
+        assert_eq!(index.query(&text('a', 1)), 1.0);
+        assert_eq!(index.query(&text('b', 1)), 0.0);
     }
 
     #[test]
-    fn eviction_at_capacity_maintains_max_size() {
-        let mut idx = CacheHitIndex::new(3);
-        idx.insert("prompt one");
-        idx.insert("prompt two");
-        idx.insert("prompt three");
-        idx.insert("prompt four"); // evicts "prompt one"
-
-        assert_eq!(idx.size(), 3);
+    fn a_prompt_longer_than_the_index_keeps_its_beginning() {
+        let mut index = CacheHitIndex::new(2);
+        index.insert(&text('a', 8));
+        assert_eq!(index.size(), 2);
+        assert_eq!(index.query(&text('a', 8)), 0.25);
     }
 
     #[test]
-    fn evicted_entry_no_longer_matches() {
-        let mut idx = CacheHitIndex::new(2);
-        idx.insert("a completely unique first prompt about astronomy");
-        idx.insert("second prompt");
-        idx.insert("third prompt"); // evicts the astronomy prompt
-
-        let prob = idx.query("a completely unique first prompt about astronomy");
-        assert!(
-            prob < 0.9,
-            "evicted entry should not still produce a near-exact match, got {prob}"
-        );
-    }
-
-    #[test]
-    fn empty_string_insert_does_not_index() {
-        let mut idx = CacheHitIndex::with_defaults();
-        idx.insert("");
-        assert_eq!(idx.size(), 0, "empty prompt should not be indexed");
-    }
-
-    #[test]
-    fn empty_string_query_returns_zero() {
-        let mut idx = CacheHitIndex::with_defaults();
-        idx.insert("some real prompt");
-        assert_eq!(idx.query(""), 0.0);
-    }
-
-    #[test]
-    fn default_max_entries_matches_module_constant() {
-        let idx = CacheHitIndex::with_defaults();
-        assert_eq!(idx.max_entries, DEFAULT_MAX_ENTRIES);
+    fn multibyte_text_split_inside_a_character_does_not_panic() {
+        let mut index = CacheHitIndex::with_defaults();
+        let prompt = "é".repeat(PREFIX_BLOCK_BYTES) + "x";
+        index.insert(&prompt);
+        assert!(index.query(&prompt) > 0.9);
     }
 }

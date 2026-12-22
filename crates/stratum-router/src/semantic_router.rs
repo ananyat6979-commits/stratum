@@ -5,7 +5,7 @@
 //! observations per worker).
 //!
 //! # Pipeline per request
-//! 1. Check backpressure, shed immediately if the SLA bucket is exhausted
+//! 1. The caller checks admit() for the request's service class before route()
 //! 2. Filter to registry-routable workers, only workers explicitly marked
 //!    Unavailable are excluded; a worker absent from the registry is treated
 //!    as routable (registry is opt-in health tracking, not a whitelist)
@@ -15,7 +15,7 @@
 //!    fall back to round-robin so load distribution isn't silently disabled
 //!    during the cold-start window
 //! 5. Otherwise, fetch oracle signals for all routable workers and score them
-//! 6. Select the highest-scoring worker via select_best_with_score()
+//! 6. Select the highest-scoring worker via best_candidates(), rotating ties
 //! 7. Update the LinUCB bandit with the routing decision (deferred, actual
 //!    reward requires observing the outcome, so bandit.update() is called by
 //!    the caller after the inference completes, not here)
@@ -33,12 +33,12 @@ use crate::backpressure::{BackpressureController, BackpressureDecision, RouterSl
 use crate::cache_hit_index::CacheHitIndex;
 use crate::consistent_hash::affinity_bucket;
 use crate::router::{RouterError, RouterStrategy, RoutingDecision, WorkerSpec};
-use crate::scoring::{select_best_with_score, RoutingSignals, ScoreWeights};
+use crate::scoring::{best_candidates, RoutingSignals, ScoreWeights};
 use crate::worker_registry::{WorkerHealth, WorkerRegistry};
 
 /// Minimum number of oracle observations before trusting oracle signals.
 /// Below this threshold, neutral signals are used (equivalent to round-robin).
-const MIN_ORACLE_PULLS: u64 = 5;
+pub(crate) const MIN_ORACLE_PULLS: u64 = 5;
 
 /// KV pressure threshold above which affinity routing is overridden.
 /// If the affinity worker's pressure exceeds this, fall through to scoring.
@@ -115,11 +115,9 @@ pub struct SemanticRouter<P: WorkerSignalsProvider> {
     signals_provider: Arc<P>,
     backpressure: Arc<BackpressureController>,
     weights: Arc<RwLock<ScoreWeights>>,
-    /// Round-robin counter used only during pre-warmup fallback, when no
-    /// worker has enough oracle observations to trust score-based routing.
-    /// Mirrors RoundRobinRouter's counter design so behavior degrades to
-    /// something at least as good as the strategy this one replaces.
-    fallback_counter: std::sync::atomic::AtomicU64,
+    /// Rotates across equal choices: all workers before warm-up, and workers
+    /// tied for the best score afterwards.
+    rotation: std::sync::atomic::AtomicU64,
     /// Per-worker cache-hit indices. Computed locally and synchronously
     /// , this signal cannot come from the HTTP-polled signals_provider
     /// because cache_hit_prob is a (request, worker) pair signal, not
@@ -141,7 +139,7 @@ impl<P: WorkerSignalsProvider> SemanticRouter<P> {
             signals_provider,
             backpressure,
             weights: Arc::new(RwLock::new(ScoreWeights::equal())),
-            fallback_counter: std::sync::atomic::AtomicU64::new(0),
+            rotation: std::sync::atomic::AtomicU64::new(0),
             cache_hit_indices: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -179,7 +177,7 @@ impl<P: WorkerSignalsProvider> SemanticRouter<P> {
         let indices = self.cache_hit_indices.read().unwrap();
         indices
             .get(worker_id)
-            .map(|idx| idx.query(prompt) as f64)
+            .map(|idx| idx.query(prompt))
             .unwrap_or(0.0)
     }
 
@@ -227,6 +225,10 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
         self.record_routing_outcome(worker_id, prompt);
     }
 
+    fn admit(&self, class: RouterSlaClass) -> bool {
+        self.backpressure.check(class) == BackpressureDecision::Admit
+    }
+
     fn route(
         &self,
         replay_key: &str,
@@ -234,17 +236,6 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
         workers: &[WorkerSpec],
     ) -> Result<RoutingDecision, RouterError> {
         if workers.is_empty() {
-            return Err(RouterError::NoWorkersAvailable);
-        }
-
-        // Backpressure check: shed before doing any scoring work.
-        // SLA class is inferred from a "sla:<class>:" prefix convention on
-        // replay_key, mirroring the "session:<id>:" convention used for
-        // affinity. Defaults to Batch (most permissive bucket) if absent,
-        // since gateway-level SLA assignment already happened upstream,
-        // this is a defense-in-depth check, not the primary enforcement point.
-        let sla_class = infer_sla_class(replay_key);
-        if self.backpressure.check(sla_class) == BackpressureDecision::Shed {
             return Err(RouterError::NoWorkersAvailable);
         }
 
@@ -312,7 +303,7 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
         // FIX 2: pre-warmup fallback. If NO worker has enough oracle
         // observations to be trusted, score-based selection would compare
         // identical neutral() signals across every candidate, and
-        // select_best_with_score's strict `>` tie-break pins every request to
+        // an index-order tie-break pins every request to
         // index 0, silently disabling load distribution during the exact
         // window (cold start, cache empty) where it matters most. This is
         // a regression versus RoundRobinRouter, the strategy being replaced.
@@ -323,7 +314,7 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
 
         if !any_warmed {
             let idx = self
-                .fallback_counter
+                .rotation
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize
                 % routable.len();
             return Ok(RoutingDecision {
@@ -340,13 +331,23 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
 
         // Score-based routing: at least one worker has trustworthy signals.
         let weights = self.current_weights();
+        // An unmeasured worker is assumed as loaded as the fullest measured
+        // one. Zero would make it beat every worker with real data.
+        let assumed_pressure = oracle_signals
+            .iter()
+            .filter(|s| s.n_observations >= MIN_ORACLE_PULLS)
+            .map(|s| s.signals.kv_pressure)
+            .fold(0.0, f64::max);
         let signals_vec: Vec<RoutingSignals> = oracle_signals
             .iter()
             .map(|s| {
                 let mut signals = if s.n_observations >= MIN_ORACLE_PULLS {
                     s.signals
                 } else {
-                    RoutingSignals::neutral()
+                    RoutingSignals {
+                        kv_pressure: assumed_pressure,
+                        ..RoutingSignals::neutral()
+                    }
                 };
                 // OVERWRITE: cache_hit_prob from the HTTP wire is always a
                 // placeholder (api.py permanently reports 0.0 for this field
@@ -360,14 +361,29 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
             })
             .collect();
 
-        let (best_idx, score) = select_best_with_score(&routable, &signals_vec, &weights)
+        let in_flight: Vec<usize> = worker_ids
+            .iter()
+            .map(|id| self.registry.in_flight(id))
+            .collect();
+        let (tied, score) = best_candidates(&routable, &signals_vec, &in_flight, &weights)
             .ok_or(RouterError::NoWorkersAvailable)?;
+        let best_idx = if tied.len() == 1 {
+            tied[0]
+        } else {
+            let turn = self
+                .rotation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tied[turn as usize % tied.len()]
+        };
 
         let worker = routable[best_idx].clone();
 
         Ok(RoutingDecision {
             score,
-            reason: format!("semantic:score={score:.3}"),
+            reason: format!(
+                "semantic:score={score:.3},in_flight={}",
+                in_flight[best_idx]
+            ),
             worker,
             oracle_snapshot: Some(crate::router::OracleSnapshot {
                 // From signals_vec[best_idx], the LOCALLY-CORRECTED
@@ -393,27 +409,14 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
     }
 }
 
-/// Infer the router-tier SLA class from a replay_key's optional
-/// "sla:<class>:" prefix. Defaults to Batch if absent or unrecognized,
-/// this is a secondary defense-in-depth check; the gateway already
-/// enforces SLA-aware rate limiting upstream, so an unparseable class
-/// here should fail open to the least-privileged bucket, not error out.
-fn infer_sla_class(replay_key: &str) -> RouterSlaClass {
-    replay_key
-        .strip_prefix("sla:")
-        .and_then(|s| s.split(':').next())
-        .map(|class| match class {
-            "realtime" => RouterSlaClass::Realtime,
-            "interactive" => RouterSlaClass::Interactive,
-            _ => RouterSlaClass::Batch,
-        })
-        .unwrap_or(RouterSlaClass::Batch)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::worker_registry::WorkerRegistry;
+
+    /// Longer than one prefix block, so a repeat counts as a cache hit.
+    const LONG_PROMPT: &str = "You are a careful geography tutor. Answer in one short \
+                               sentence. What is the capital of France?";
 
     fn test_workers(n: u32) -> Vec<WorkerSpec> {
         (0..n)
@@ -558,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn backpressure_shed_prevents_routing() {
+    fn admission_is_independent_per_service_class() {
         let registry = Arc::new(WorkerRegistry::new());
         // Tiny capacity so we can exhaust it deterministically
         let bp = Arc::new(BackpressureController::new(
@@ -576,29 +579,13 @@ mod tests {
             },
         ));
         let router = SemanticRouter::new(registry, Arc::new(MockSignalsProvider::neutral()), bp);
-        let workers = test_workers(2);
 
-        // First request consumes the single token
-        let first = router.route("sla:realtime:req-1", "test prompt", &workers);
-        assert!(first.is_ok());
-
-        // Second immediate request should be shed
-        let second = router.route("sla:realtime:req-2", "test prompt", &workers);
-        assert!(matches!(second, Err(RouterError::NoWorkersAvailable)));
-    }
-
-    #[test]
-    fn infer_sla_class_defaults_to_batch() {
-        assert_eq!(infer_sla_class("plain-key"), RouterSlaClass::Batch);
-        assert_eq!(
-            infer_sla_class("sla:realtime:key"),
-            RouterSlaClass::Realtime
-        );
-        assert_eq!(
-            infer_sla_class("sla:interactive:key"),
-            RouterSlaClass::Interactive
-        );
-        assert_eq!(infer_sla_class("sla:bogus:key"), RouterSlaClass::Batch);
+        // Exhausting one class must not consume another class's tokens.
+        assert!(router.admit(RouterSlaClass::Batch));
+        assert!(!router.admit(RouterSlaClass::Batch));
+        assert!(router.admit(RouterSlaClass::Realtime));
+        assert!(!router.admit(RouterSlaClass::Realtime));
+        assert!(router.admit(RouterSlaClass::Interactive));
     }
 
     #[test]
@@ -655,6 +642,65 @@ mod tests {
     }
 
     #[test]
+    fn scored_ties_rotate_and_repeats_return_to_the_warm_worker() {
+        let router = test_router(MockSignalsProvider::warmed(RoutingSignals::neutral()));
+        let workers = test_workers(2);
+        let route = |prompt: &str| {
+            let id = router
+                .route("key", prompt, &workers)
+                .unwrap()
+                .worker
+                .worker_id;
+            router.record_routing_outcome(&id, prompt);
+            id
+        };
+        let other = "Summarize why the sky appears blue. ".repeat(4);
+        let first = route(LONG_PROMPT);
+        let second = route(&other);
+        assert_ne!(first, second);
+        for _ in 0..3 {
+            assert_eq!(route(LONG_PROMPT), first);
+            assert_eq!(route(&other), second);
+        }
+    }
+
+    #[test]
+    fn unmeasured_worker_does_not_beat_a_measured_one() {
+        struct OnlyFirstMeasured;
+        impl WorkerSignalsProvider for OnlyFirstMeasured {
+            fn signals_for_workers(&self, worker_ids: &[&str]) -> Vec<WorkerOracleSignals> {
+                worker_ids
+                    .iter()
+                    .map(|id| WorkerOracleSignals {
+                        worker_id: id.to_string(),
+                        signals: RoutingSignals {
+                            kv_pressure: if *id == "worker-0" { 0.4 } else { 0.0 },
+                            ..RoutingSignals::neutral()
+                        },
+                        n_observations: if *id == "worker-0" { 9 } else { 0 },
+                    })
+                    .collect()
+            }
+        }
+        let router = SemanticRouter::new(
+            Arc::new(WorkerRegistry::new()),
+            Arc::new(OnlyFirstMeasured),
+            Arc::new(BackpressureController::with_defaults()),
+        );
+        let workers = test_workers(2);
+        let picks: Vec<String> = (0..4)
+            .map(|_| {
+                router
+                    .route("key", "hi", &workers)
+                    .unwrap()
+                    .worker
+                    .worker_id
+            })
+            .collect();
+        assert_eq!(picks, ["worker-0", "worker-1", "worker-0", "worker-1"]);
+    }
+
+    #[test]
     fn cache_hit_prob_from_history_influences_selection() {
         let registry = Arc::new(WorkerRegistry::new());
         let bp = Arc::new(BackpressureController::with_defaults());
@@ -665,16 +711,14 @@ mod tests {
         );
         let workers = test_workers(2);
 
-        // Record that "worker-1" recently handled a very similar prompt
-        router.record_routing_outcome("worker-1", "What is the capital of France?");
+        // Record that "worker-1" recently completed the same prompt
+        router.record_routing_outcome("worker-1", LONG_PROMPT);
         // (the trait-object path is covered separately, see
         // record_outcome_through_trait_object_reaches_cache_hit_index below)
 
-        // A near-identical prompt should now favor worker-1 via cache_hit_prob,
-        // even though the HTTP-sourced signals are identical (neutral) for both
-        let decision = router
-            .route("key", "What is the capital of France?", &workers)
-            .unwrap();
+        // The repeat should now favor worker-1 via cache_hit_prob, even though
+        // the HTTP-sourced signals are identical (neutral) for both
+        let decision = router.route("key", LONG_PROMPT, &workers).unwrap();
 
         assert_eq!(
             decision.worker.worker_id, "worker-1",
@@ -704,11 +748,9 @@ mod tests {
         let workers = test_workers(2);
 
         let strategy: &dyn RouterStrategy = &router;
-        strategy.record_outcome("worker-1", "What is the capital of France?");
+        strategy.record_outcome("worker-1", LONG_PROMPT);
 
-        let decision = strategy
-            .route("key", "What is the capital of France?", &workers)
-            .unwrap();
+        let decision = strategy.route("key", LONG_PROMPT, &workers).unwrap();
 
         assert_eq!(
             decision.worker.worker_id, "worker-1",

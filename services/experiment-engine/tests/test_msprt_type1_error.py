@@ -167,7 +167,7 @@ class TestMSPRTType1ErrorControl:
             # explicitly flagged at the time as unverified, no
             # diagnostic run had actually been done for this
             # configuration. The full test run that carried that
-            # placeholder (see commit b9e13ad) measured the real rate
+            # placeholder (see commit b241eae) measured the real rate
             # directly: 0.0696 at N_SIMULATIONS=5000, 3000-step
             # horizon. Replacing the placeholder with that measurement
             # rather than continuing to guess.

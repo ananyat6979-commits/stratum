@@ -1,27 +1,8 @@
 """
-Tests for collector.py.
+Tests for collector.py: what a scrape reports when it works and when it fails.
 
-This file did not exist before this fix. Its absence is exactly why
-the bug it tests for shipped undetected: nothing exercised
-_fetch_ollama_utilization's or _scrape_worker's failure paths.
-
-The bug: _fetch_ollama_utilization used to catch every exception
-(connection refused, timeout, malformed JSON) and silently return
-0.0. That 0.0 flowed back through _fetch_utilization into
-_scrape_worker as a clean, successful return value, no exception
-ever reached _scrape_worker's own except block, whose comment
-promises "record as high pressure (conservative)" on failure. A
-broken or unreachable Ollama worker was therefore recorded as
-scrape_success=True with kv_utilization=0.0: indistinguishable from a
-genuinely idle, healthy worker, and read by KvPressurePredictor and
-the router as the safest possible place to send traffic.
-
-The fix makes _fetch_ollama_utilization (and _fetch_utilization)
-return None specifically on a failed scrape, and _scrape_worker checks
-for None explicitly rather than relying on an exception to propagate.
-These tests exercise that distinction directly, using
-httpx.MockTransport to simulate real connection failures without a
-live server.
+httpx.MockTransport stands in for the workers. See ADR-010 for why a failed
+scrape must never look like an idle worker.
 """
 
 import asyncio
@@ -245,3 +226,90 @@ def test_failure_followed_by_recovery_reports_real_reading_again():
     assert first.kv_utilization == 1.0
     assert second.scrape_success is True
     assert second.kv_utilization == 0.0
+
+
+def scrape_vllm(body: str, times: int = 1):
+    """Scrape a fake vLLM worker and return its metrics and predictor."""
+
+    async def go():
+        collector = MetricsCollector()
+        collector.register_worker("worker-0", "http://fake-vllm:8000", "vllm")
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+        async with _client_with_transport(transport) as client:
+            for _ in range(times):
+                await collector._scrape_all(client)
+        return collector.get_metrics("worker-0"), collector._predictors["worker-0"]
+
+    return run(go())
+
+
+@pytest.mark.parametrize("name", ["vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"])
+def test_both_vllm_metric_names_are_read(name):
+    body = (
+        f"# TYPE {name} gauge\n"
+        f'{name}{{engine="0",model_name="m"}} 0.25\n'
+        f'{name}{{engine="1",model_name="m"}} 0.97\n'
+        "vllm:num_requests_running 3.0\n"
+    )
+    metrics, predictor = scrape_vllm(body)
+    assert metrics.scrape_success is True
+    assert metrics.kv_utilization == pytest.approx(0.97)
+    assert predictor.n_observations == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "vllm:num_requests_running 3.0\n",
+        "vllm:kv_cache_usage_perc_created 1.7e9\n",
+        "vllm:kv_cache_usage_perc NaN\n",
+        "vllm:kv_cache_usage_perc not-a-number\n",
+        "",
+    ],
+)
+def test_missing_or_unusable_vllm_metric_is_a_failed_scrape(body):
+    metrics, predictor = scrape_vllm(body)
+    assert metrics.scrape_success is False
+    assert metrics.kv_utilization == 1.0
+    assert predictor.n_observations == 0
+
+
+@pytest.mark.parametrize("backend", ["ollama", "vllm"])
+def test_an_unreachable_worker_reports_high_pressure_and_never_warms_up(backend):
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    async def go():
+        collector = MetricsCollector()
+        collector.register_worker("worker-0", "http://down", backend)
+        async with _client_with_transport(httpx.MockTransport(refuse)) as client:
+            for _ in range(6):
+                await collector._scrape_all(client)
+        return collector.get_metrics("worker-0"), collector._predictors["worker-0"]
+
+    metrics, predictor = run(go())
+    assert metrics.predicted_utilization == 1.0
+    assert predictor.is_warmed_up is False
+
+
+def test_an_outage_does_not_distort_the_prediction_after_recovery():
+    up = {"value": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not up["value"]:
+            return httpx.Response(503)
+        return httpx.Response(200, text="vllm:kv_cache_usage_perc 0.2\n")
+
+    async def go():
+        collector = MetricsCollector()
+        collector.register_worker("worker-0", "http://fake-vllm:8000", "vllm")
+        readings = []
+        async with _client_with_transport(httpx.MockTransport(handler)) as client:
+            for up["value"] in [True] * 5 + [False] * 5 + [True]:
+                await collector._scrape_all(client)
+                readings.append(collector.get_metrics("worker-0").predicted_utilization)
+        return readings
+
+    readings = run(go())
+    assert readings[5:10] == [1.0] * 5
+    assert readings[-1] == pytest.approx(0.2)

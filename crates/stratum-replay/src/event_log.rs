@@ -76,6 +76,7 @@ impl std::fmt::Display for EventLogError {
             Self::RedbTable(e) => write!(f, "redb table error: {e}"),
             Self::RedbCommit(e) => write!(f, "redb commit error: {e}"),
             Self::RedbStorage(e) => write!(f, "redb storage error: {e}"),
+            Self::Output(e) => write!(f, "event output error: {e}"),
             Self::Serialization(s) => write!(f, "serialization error: {s}"),
             Self::NonMonotonicTimestamp {
                 attempted,

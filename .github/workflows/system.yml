@@ -56,7 +56,7 @@ jobs:
             files: system/compose.yml
             rates: 0.02 0.04 0.06 0.08
             step_seconds: 300
-            capacity: ""
+            capacity: 0.06
             only: worker_stopped worker_frozen overload
     env:
       COMPOSE_FILE: ${{ matrix.files }}
@@ -68,10 +68,9 @@ jobs:
       - name: Raise the load until a target is missed
         run: uv run system/bench.py ramp --mode ${{ matrix.mode }} --rates ${{ matrix.rates }} --seconds ${{ matrix.step_seconds }} --out results/${{ matrix.mode }}-ramp.json
       - name: Break each part
-        run: |
-          capacity="${{ matrix.capacity }}"
-          capacity="${capacity:-$(jq '.highest_rate_held // 0.02' results/${{ matrix.mode }}-ramp.json)}"
-          uv run system/bench.py faults --mode ${{ matrix.mode }} --capacity "$capacity" --only ${{ matrix.only }} --out results/${{ matrix.mode }}-faults.json
+        run: >
+          uv run system/bench.py faults --mode ${{ matrix.mode }} --capacity ${{ matrix.capacity }}
+          --only ${{ matrix.only }} --out results/${{ matrix.mode }}-faults.json
       - name: Summarise
         if: always()
         run: uv run system/bench.py table results/*.json | tee -a "$GITHUB_STEP_SUMMARY"

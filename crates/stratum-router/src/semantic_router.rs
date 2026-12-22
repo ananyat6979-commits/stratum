@@ -5,7 +5,7 @@
 //! observations per worker).
 //!
 //! # Pipeline per request
-//! 1. Check backpressure, shed immediately if the SLA bucket is exhausted
+//! 1. The caller checks admit() for the request's service class before route()
 //! 2. Filter to registry-routable workers, only workers explicitly marked
 //!    Unavailable are excluded; a worker absent from the registry is treated
 //!    as routable (registry is opt-in health tracking, not a whitelist)
@@ -227,6 +227,10 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
         self.record_routing_outcome(worker_id, prompt);
     }
 
+    fn admit(&self, class: RouterSlaClass) -> bool {
+        self.backpressure.check(class) == BackpressureDecision::Admit
+    }
+
     fn route(
         &self,
         replay_key: &str,
@@ -234,17 +238,6 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
         workers: &[WorkerSpec],
     ) -> Result<RoutingDecision, RouterError> {
         if workers.is_empty() {
-            return Err(RouterError::NoWorkersAvailable);
-        }
-
-        // Backpressure check: shed before doing any scoring work.
-        // SLA class is inferred from a "sla:<class>:" prefix convention on
-        // replay_key, mirroring the "session:<id>:" convention used for
-        // affinity. Defaults to Batch (most permissive bucket) if absent,
-        // since gateway-level SLA assignment already happened upstream,
-        // this is a defense-in-depth check, not the primary enforcement point.
-        let sla_class = infer_sla_class(replay_key);
-        if self.backpressure.check(sla_class) == BackpressureDecision::Shed {
             return Err(RouterError::NoWorkersAvailable);
         }
 
@@ -391,23 +384,6 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
     fn strategy_name(&self) -> &'static str {
         "semantic"
     }
-}
-
-/// Infer the router-tier SLA class from a replay_key's optional
-/// "sla:<class>:" prefix. Defaults to Batch if absent or unrecognized,
-/// this is a secondary defense-in-depth check; the gateway already
-/// enforces SLA-aware rate limiting upstream, so an unparseable class
-/// here should fail open to the least-privileged bucket, not error out.
-fn infer_sla_class(replay_key: &str) -> RouterSlaClass {
-    replay_key
-        .strip_prefix("sla:")
-        .and_then(|s| s.split(':').next())
-        .map(|class| match class {
-            "realtime" => RouterSlaClass::Realtime,
-            "interactive" => RouterSlaClass::Interactive,
-            _ => RouterSlaClass::Batch,
-        })
-        .unwrap_or(RouterSlaClass::Batch)
 }
 
 #[cfg(test)]
@@ -558,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn backpressure_shed_prevents_routing() {
+    fn admission_is_independent_per_service_class() {
         let registry = Arc::new(WorkerRegistry::new());
         // Tiny capacity so we can exhaust it deterministically
         let bp = Arc::new(BackpressureController::new(
@@ -576,29 +552,13 @@ mod tests {
             },
         ));
         let router = SemanticRouter::new(registry, Arc::new(MockSignalsProvider::neutral()), bp);
-        let workers = test_workers(2);
 
-        // First request consumes the single token
-        let first = router.route("sla:realtime:req-1", "test prompt", &workers);
-        assert!(first.is_ok());
-
-        // Second immediate request should be shed
-        let second = router.route("sla:realtime:req-2", "test prompt", &workers);
-        assert!(matches!(second, Err(RouterError::NoWorkersAvailable)));
-    }
-
-    #[test]
-    fn infer_sla_class_defaults_to_batch() {
-        assert_eq!(infer_sla_class("plain-key"), RouterSlaClass::Batch);
-        assert_eq!(
-            infer_sla_class("sla:realtime:key"),
-            RouterSlaClass::Realtime
-        );
-        assert_eq!(
-            infer_sla_class("sla:interactive:key"),
-            RouterSlaClass::Interactive
-        );
-        assert_eq!(infer_sla_class("sla:bogus:key"), RouterSlaClass::Batch);
+        // Exhausting one class must not consume another class's tokens.
+        assert!(router.admit(RouterSlaClass::Batch));
+        assert!(!router.admit(RouterSlaClass::Batch));
+        assert!(router.admit(RouterSlaClass::Realtime));
+        assert!(!router.admit(RouterSlaClass::Realtime));
+        assert!(router.admit(RouterSlaClass::Interactive));
     }
 
     #[test]

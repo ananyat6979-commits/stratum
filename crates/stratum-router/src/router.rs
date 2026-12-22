@@ -20,6 +20,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::backpressure::RouterSlaClass;
 use stratum_replay::event_log::{AppendOnlyEventLog, EventLogError, ReplayEvent};
 
 /// A worker available to receive inference requests.
@@ -160,6 +161,13 @@ pub trait RouterStrategy: Send + Sync + 'static {
         prompt: &str,
         workers: &[WorkerSpec],
     ) -> Result<RoutingDecision, RouterError>;
+
+    /// Decide whether a request of this service class may be routed now.
+    /// Call once per request, before `route()`. `false` means shed it (429).
+    /// Strategies without backpressure admit everything.
+    fn admit(&self, _class: RouterSlaClass) -> bool {
+        true
+    }
 
     /// Human-readable name for this strategy, used in telemetry labels.
     fn strategy_name(&self) -> &'static str;

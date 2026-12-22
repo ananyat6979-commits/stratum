@@ -30,7 +30,7 @@ use axum::Router;
 use serde_json::json;
 
 use stratum_replay::event_log::AppendOnlyEventLog;
-use stratum_router::backpressure::BackpressureController;
+use stratum_router::backpressure::{BackpressureController, RouterSlaClass};
 use stratum_router::http_signals_provider::HttpSignalsProvider;
 use stratum_router::router::{route_and_log, RoundRobinRouter, RouterStrategy, WorkerSpec};
 use stratum_router::semantic_router::SemanticRouter;
@@ -38,7 +38,7 @@ use stratum_router::worker_registry::WorkerRegistry;
 
 use crate::proto::{to_inference_request, OpenAiCompatRequest};
 use crate::rate_limit::RateLimiter;
-use crate::sla::assign_sla_class;
+use crate::sla::{assign_sla_class, SlaClass};
 
 /// How often unavailable workers are probed for recovery.
 const RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -308,6 +308,14 @@ fn extract_auth_header(headers: &HeaderMap) -> Option<&str> {
     headers.get("authorization")?.to_str().ok()
 }
 
+fn to_router_sla_class(class: SlaClass) -> RouterSlaClass {
+    match class {
+        SlaClass::Realtime => RouterSlaClass::Realtime,
+        SlaClass::Interactive => RouterSlaClass::Interactive,
+        SlaClass::Batch => RouterSlaClass::Batch,
+    }
+}
+
 /// Whether a non-success worker status is evidence against the worker.
 /// Other 4xx replies, such as 404 for an unknown model, describe the client's
 /// request. Counting them would let one client exclude a healthy worker.
@@ -371,6 +379,21 @@ async fn handle_chat_completions(
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
                 "error": "rate limit exceeded",
+                "sla_class": sla_class.as_str(),
+            })),
+        )
+            .into_response();
+    }
+
+    if !state.router.admit(to_router_sla_class(sla_class)) {
+        tracing::warn!(
+            stratum.sla_class = %sla_class.as_str(),
+            "request rejected: router backpressure"
+        );
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "router is shedding load",
                 "sla_class": sla_class.as_str(),
             })),
         )
@@ -983,6 +1006,38 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
         assert!(state.event_log.is_empty().unwrap());
+    }
+
+    #[tokio::test]
+    async fn exhausted_batch_backpressure_returns_429_and_admits_realtime() {
+        use stratum_router::backpressure::BucketConfig;
+        let bucket = |capacity| BucketConfig {
+            capacity,
+            refill_rate_per_sec: 0.0,
+        };
+        let mut state = test_state_with_semantic_router();
+        state.router = Arc::new(SemanticRouter::new(
+            Arc::clone(state.worker_registry.as_ref().expect("worker registry")),
+            Arc::new(stratum_router::semantic_router::MockSignalsProvider::neutral()),
+            Arc::new(BackpressureController::new(
+                bucket(1.0),
+                bucket(1.0),
+                bucket(0.0),
+            )),
+        ));
+        let body = r#"{"model":"phi3:mini","messages":[{"role":"user","content":"hi"}]}"#;
+
+        for (auth, expected) in [
+            (None, StatusCode::TOO_MANY_REQUESTS),
+            // Reaches dispatch, which fails because the fixture has no worker.
+            (Some("Bearer rt-abc"), StatusCode::BAD_GATEWAY),
+        ] {
+            let response = build_router(state.clone())
+                .oneshot(json_request(body, auth))
+                .await
+                .expect("gateway response");
+            assert_eq!(response.status(), expected);
+        }
     }
 
     #[tokio::test]

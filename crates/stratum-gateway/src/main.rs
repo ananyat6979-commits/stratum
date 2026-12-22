@@ -1,7 +1,8 @@
 //! stratum-gateway binary entrypoint.
 //!
 //! Binds the Axum router built in `ingress.rs` to a TCP listener and
-//! serves it. It has no config file, health route or graceful shutdown.
+//! serves it. There is no config file. `GET /health` answers while the process
+//! runs, and a termination signal lets requests in progress finish.
 //!
 //! # Configuration via environment variables
 //!
@@ -23,6 +24,9 @@
 //! already-tested path (see
 //! `pre_warmup_fallback_distributes_evenly_across_workers` in
 //! stratum-router).
+//!
+//! `STRATUM_BIND_ADDRESS` (default `127.0.0.1`): the gateway does not check
+//! tokens, so give it another address only on a private network.
 //!
 //! `STRATUM_GATEWAY_PORT` (default `8080`), `STRATUM_EVENT_LOG_PATH`
 //! (default `gateway_event_log.redb`), `STRATUM_WORKER_0_URL` (default
@@ -87,7 +91,7 @@ async fn main() {
     let event_log_path = env_or("STRATUM_EVENT_LOG_PATH", "gateway_event_log.redb");
     let worker_0_url = env_or("STRATUM_WORKER_0_URL", "http://127.0.0.1:11434");
     let cache_oracle_url = env_or("STRATUM_CACHE_ORACLE_URL", "http://127.0.0.1:8001");
-    let bind_addr = format!("127.0.0.1:{port}");
+    let bind_addr = format!("{}:{port}", env_or("STRATUM_BIND_ADDRESS", "127.0.0.1"));
 
     let mut workers = vec![WorkerSpec::new("worker-0", worker_0_url)];
     if let Ok(worker_1_url) = std::env::var("STRATUM_WORKER_1_URL") {
@@ -139,5 +143,29 @@ async fn main() {
     println!(
         r#"       -d '{{"model":"phi3:mini","messages":[{{"role":"user","content":"hello"}}],"max_tokens":50}}'"#
     );
-    axum::serve(listener, app).await.expect("server error");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(termination())
+        .await
+        .expect("server error");
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM, which is how containers are stopped.
+async fn termination() {
+    let interrupt = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for Ctrl-C");
+    };
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to listen for SIGTERM");
+        tokio::select! {
+            () = interrupt => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    interrupt.await;
 }

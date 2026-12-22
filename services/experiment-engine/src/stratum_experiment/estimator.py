@@ -71,8 +71,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
-PROPENSITY_CLIP_MIN = 1e-6
-PROPENSITY_CLIP_MAX = 1.0 - 1e-6
+# Scores closer to 0 or 1 than this are rejected as degenerate.
+PROPENSITY_MARGIN = 1e-6
 
 
 @dataclass(frozen=True)
@@ -87,19 +87,11 @@ class DoublyRobustResult:
         this module asserting that specific inference procedure is
         itself validated here.
     n_units: number of units the estimate was computed from.
-    n_clipped_propensities: how many units had a propensity score
-        outside [PROPENSITY_CLIP_MIN, PROPENSITY_CLIP_MAX] and were
-        clipped to that boundary rather than raising. Zero is the
-        expected, healthy value; a nonzero count is a real signal the
-        propensity model is producing near-degenerate scores for some
-        units, worth investigating, not silently ignored, which is why
-        it's reported rather than only clipped.
     """
 
     ate: float
     influence_values: tuple[float, ...]
     n_units: int
-    n_clipped_propensities: int
 
     @property
     def standard_error(self) -> float:
@@ -146,7 +138,8 @@ def estimate_ate(
 
     Raises:
         ValueError: if treatments/outcomes/covariates have mismatched
-            lengths, or if the input is empty.
+            lengths, if the input is empty, or if a propensity is NaN or
+            not strictly between 0 and 1.
     """
     n = len(treatments)
     if n == 0:
@@ -158,16 +151,18 @@ def estimate_ate(
         )
 
     influence_values: list[float] = []
-    n_clipped = 0
 
-    for t_i, y_i, x_i in zip(treatments, outcomes, covariates):
+    for unit, (t_i, y_i, x_i) in enumerate(zip(treatments, outcomes, covariates)):
         if t_i not in (0, 1):
             raise ValueError(f"treatment must be 0 or 1, got {t_i}")
 
         e_i = propensity_model(x_i)
-        if not (PROPENSITY_CLIP_MIN <= e_i <= PROPENSITY_CLIP_MAX):
-            n_clipped += 1
-            e_i = min(max(e_i, PROPENSITY_CLIP_MIN), PROPENSITY_CLIP_MAX)
+        # Written so that NaN fails too.
+        if not (PROPENSITY_MARGIN <= e_i <= 1.0 - PROPENSITY_MARGIN):
+            raise ValueError(
+                f"propensity must be strictly between 0 and 1, got {e_i} for unit {unit}. "
+                f"Exclude units with no chance of one treatment before estimating."
+            )
 
         mu_1_i = outcome_model_treated(x_i)
         mu_0_i = outcome_model_control(x_i)
@@ -190,5 +185,4 @@ def estimate_ate(
         ate=ate,
         influence_values=tuple(influence_values),
         n_units=n,
-        n_clipped_propensities=n_clipped,
     )

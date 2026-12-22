@@ -12,14 +12,17 @@
 //! Degraded workers remain routable. Affinity requires a healthy worker.
 //! Unavailable workers are excluded from routing until they recover.
 //!
-//! The gateway records dispatch outcomes. An unavailable worker receives no
-//! dispatch, so the gateway probes it in the background and readmits it as
-//! Degraded once it answers. A real completion then restores Healthy.
+//! The gateway records dispatch outcomes and probes every worker in the
+//! background. A frozen worker accepts requests and never answers, so only a
+//! probe can tell it from a slow one. An Unavailable worker returns as Degraded
+//! once it answers a probe. A real completion then restores Healthy.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
+
+use tokio::sync::watch;
 
 use crate::router::WorkerSpec;
 
@@ -27,6 +30,10 @@ use crate::router::WorkerSpec;
 const DEGRADED_AFTER_FAILURES: u32 = 3;
 /// Consecutive failures at which a worker becomes Unavailable.
 const UNAVAILABLE_AFTER_FAILURES: u32 = 10;
+
+/// Probes in a row without any answer at which a worker becomes Unavailable.
+/// One lost probe can be a brief pause, so it is not enough.
+const UNAVAILABLE_AFTER_SILENT_PROBES: u32 = 2;
 
 /// Health state of a single worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +65,9 @@ pub struct WorkerEntry {
     /// Consecutive routing failures since last success.
     /// Used for implicit health degradation.
     pub consecutive_failures: u32,
+    silent_probes: u32,
+    /// Holds true while Unavailable, so waiting requests can leave at once.
+    lost: watch::Sender<bool>,
     /// Requests dispatched to this worker that have not finished.
     in_flight: Arc<AtomicUsize>,
 }
@@ -81,8 +91,16 @@ impl WorkerEntry {
             registered_at: now,
             last_health_update: now,
             consecutive_failures: 0,
+            silent_probes: 0,
+            lost: watch::Sender::new(false),
             in_flight: Arc::default(),
         }
+    }
+
+    fn set_health(&mut self, health: WorkerHealth) {
+        self.health = health;
+        self.last_health_update = Instant::now();
+        self.lost.send_replace(!health.is_routable());
     }
 
     /// Dispatches to this worker that have not finished.
@@ -97,7 +115,7 @@ impl WorkerEntry {
         self.consecutive_failures = 0;
         self.last_health_update = Instant::now();
         if self.health == WorkerHealth::Degraded {
-            self.health = WorkerHealth::Healthy;
+            self.set_health(WorkerHealth::Healthy);
         }
     }
 
@@ -108,6 +126,10 @@ impl WorkerEntry {
     /// - 10 consecutive failures → Unavailable
     pub fn record_failure(&mut self) {
         self.consecutive_failures += 1;
+        if self.health == WorkerHealth::Unavailable {
+            // A late failure must not bring back a worker that probes removed.
+            return;
+        }
         let new_health = if self.consecutive_failures >= UNAVAILABLE_AFTER_FAILURES {
             WorkerHealth::Unavailable
         } else if self.consecutive_failures >= DEGRADED_AFTER_FAILURES {
@@ -116,8 +138,7 @@ impl WorkerEntry {
             self.health
         };
         if new_health != self.health {
-            self.health = new_health;
-            self.last_health_update = Instant::now();
+            self.set_health(new_health);
         }
     }
 }
@@ -196,14 +217,34 @@ impl WorkerRegistry {
             .map_or(0, |entry| entry.in_flight.load(Ordering::Relaxed))
     }
 
-    /// Return the workers that need a recovery probe.
-    pub fn unavailable_workers(&self) -> Vec<WorkerSpec> {
-        let workers = self.workers.read().unwrap();
-        workers
-            .values()
-            .filter(|e| e.health == WorkerHealth::Unavailable)
-            .map(|e| e.spec.clone())
-            .collect()
+    /// Wait until this worker is Unavailable. Never returns for a worker that
+    /// is not registered.
+    pub async fn wait_until_lost(&self, worker_id: &str) {
+        let receiver = {
+            let workers = self.workers.read().unwrap();
+            workers.get(worker_id).map(|entry| entry.lost.subscribe())
+        };
+        match receiver {
+            // An error means the entry was removed, which also loses the worker.
+            Some(mut lost) => drop(lost.wait_for(|lost| *lost).await),
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Record whether a worker gave any answer to a probe. Returns true when
+    /// silence makes it Unavailable.
+    pub fn record_probe(&self, worker_id: &str, answered: bool) -> bool {
+        let mut workers = self.workers.write().unwrap();
+        let Some(entry) = workers.get_mut(worker_id) else {
+            return false;
+        };
+        entry.silent_probes = if answered { 0 } else { entry.silent_probes + 1 };
+        let lost =
+            entry.health.is_routable() && entry.silent_probes >= UNAVAILABLE_AFTER_SILENT_PROBES;
+        if lost {
+            entry.set_health(WorkerHealth::Unavailable);
+        }
+        lost
     }
 
     /// Readmit an Unavailable worker as Degraded after a successful probe.
@@ -214,9 +255,8 @@ impl WorkerRegistry {
         let mut workers = self.workers.write().unwrap();
         match workers.get_mut(&probed.worker_id) {
             Some(entry) if entry.health == WorkerHealth::Unavailable && entry.spec == *probed => {
-                entry.health = WorkerHealth::Degraded;
+                entry.set_health(WorkerHealth::Degraded);
                 entry.consecutive_failures = DEGRADED_AFTER_FAILURES;
-                entry.last_health_update = Instant::now();
                 true
             }
             _ => false,
@@ -251,8 +291,7 @@ impl WorkerRegistry {
     pub fn set_health(&self, worker_id: &str, health: WorkerHealth) {
         let mut workers = self.workers.write().unwrap();
         if let Some(entry) = workers.get_mut(worker_id) {
-            entry.health = health;
-            entry.last_health_update = Instant::now();
+            entry.set_health(health);
         }
     }
 
@@ -283,6 +322,34 @@ mod tests {
 
     fn spec(id: &str) -> WorkerSpec {
         WorkerSpec::new(id, "127.0.0.1:11434".to_string())
+    }
+
+    #[tokio::test]
+    async fn silent_probes_lose_the_worker_and_release_waiting_requests() {
+        let registry = WorkerRegistry::new();
+        let worker = WorkerSpec::new("worker-0", "http://127.0.0.1:0");
+        registry.register(worker.clone());
+
+        assert!(!registry.record_probe("worker-0", false));
+        assert!(!registry.record_probe("worker-0", true));
+        assert!(!registry.record_probe("worker-0", false));
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Healthy));
+
+        let (lost, ()) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                registry.wait_until_lost("worker-0"),
+            ),
+            async {
+                assert!(registry.record_probe("worker-0", false));
+            }
+        );
+        lost.expect("waiting request is released");
+        (0..3).for_each(|_| registry.record_failure("worker-0"));
+        assert!(registry.routable_workers().is_empty());
+
+        assert!(registry.readmit(&worker));
+        assert_eq!(registry.routable_workers(), vec![worker]);
     }
 
     #[test]
@@ -380,7 +447,7 @@ mod tests {
         for _ in 0..10 {
             registry.record_failure("worker-0");
         }
-        assert_eq!(registry.unavailable_workers(), vec![spec("worker-0")]);
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Unavailable));
         let stale = WorkerSpec::new("worker-0", "127.0.0.1:1");
         assert!(!registry.readmit(&stale), "endpoint has changed");
 

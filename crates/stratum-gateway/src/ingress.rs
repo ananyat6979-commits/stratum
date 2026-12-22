@@ -288,6 +288,14 @@ async fn handle_chat_completions(
         }
     };
 
+    if parsed.max_tokens <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "max_tokens must be positive" })),
+        )
+            .into_response();
+    }
+
     let auth_header = extract_auth_header(&headers);
 
     // SLA class is assigned twice in this function's call graph: once here
@@ -390,6 +398,7 @@ async fn handle_chat_completions(
         "model": parsed.model,
         "prompt": inference_request.prompt,
         "stream": false,
+        "options": { "num_predict": inference_request.max_tokens },
     });
 
     let dispatch_result = state
@@ -902,6 +911,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_nonpositive_token_limits_before_routing() {
+        let state = test_state_with_unreachable_worker();
+        for limit in [0, -1] {
+            let body = json!({
+                "model": "fixture",
+                "max_tokens": limit,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let response = build_router(state.clone())
+                .oneshot(json_request(&body.to_string(), None))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(state.event_log.is_empty().unwrap());
+    }
+
+    #[tokio::test]
     async fn invalid_worker_replies_degrade_worker_until_a_valid_completion() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use stratum_router::worker_registry::WorkerHealth;
@@ -913,9 +940,12 @@ mod tests {
         let reply_number = Arc::new(AtomicUsize::new(0));
         let worker_app = Router::new().route(
             "/api/generate",
-            post(move || {
+            post(move |Json(request): Json<serde_json::Value>| {
                 let reply = reply_number.fetch_add(1, Ordering::Relaxed);
                 async move {
+                    if request["options"]["num_predict"] != 17 || request["stream"] != false {
+                        return "invalid worker options";
+                    }
                     match reply {
                         0 => "invalid response",
                         1 => r#"{"error":"worker did not complete"}"#,
@@ -938,7 +968,8 @@ mod tests {
             "http://127.0.0.1:0",
         );
         let registry = state.worker_registry.as_ref().expect("worker registry");
-        let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
+        let body =
+            r#"{"model":"fixture","max_tokens":17,"messages":[{"role":"user","content":"hi"}]}"#;
 
         for _ in 0..3 {
             let result = build_router(state.clone())

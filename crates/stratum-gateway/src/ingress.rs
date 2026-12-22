@@ -18,7 +18,7 @@
 //! handler uses the `Bytes` extractor and parses manually with
 //! `serde_json::from_slice`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -39,6 +39,46 @@ use stratum_router::worker_registry::WorkerRegistry;
 use crate::proto::{to_inference_request, OpenAiCompatRequest};
 use crate::rate_limit::RateLimiter;
 use crate::sla::assign_sla_class;
+
+/// How often unavailable workers are probed for recovery.
+const RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// A probe slower than this counts as no answer.
+const RECOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Probe Unavailable workers until the registry is dropped.
+async fn probe_unavailable_workers(
+    registry: Weak<WorkerRegistry>,
+    client: reqwest::Client,
+    interval: Duration,
+) {
+    loop {
+        tokio::time::sleep(interval).await;
+        // Do not keep the registry alive across a network wait.
+        let Some(unavailable) = registry.upgrade().map(|r| r.unavailable_workers()) else {
+            return;
+        };
+        for worker in unavailable {
+            // Ollama answers this route without loading a model.
+            let reply = client
+                .get(format!("{}/api/version", worker.address))
+                .timeout(RECOVERY_PROBE_TIMEOUT)
+                .send()
+                .await;
+            if !reply.is_ok_and(|r| r.status().is_success()) {
+                continue;
+            }
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            if registry.readmit(&worker) {
+                tracing::info!(
+                    stratum.worker_id = %worker.worker_id,
+                    "worker answered a recovery probe, readmitted as degraded"
+                );
+            }
+        }
+    }
+}
 
 /// Shared state injected into every request handler via Axum's `State`
 /// extractor. `Arc`-wrapped so cloning it per-request is cheap (refcount
@@ -171,6 +211,12 @@ impl AppState {
         for worker in &initial_workers {
             registry.register(worker.clone());
         }
+
+        tokio::spawn(probe_unavailable_workers(
+            Arc::downgrade(&registry),
+            worker_client.clone(),
+            RECOVERY_PROBE_INTERVAL,
+        ));
 
         // Poll every 2s, treat signals older than 10s as stale (falls back
         // to neutral/unwarmed rather than serving data that may no longer
@@ -937,6 +983,61 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
         assert!(state.event_log.is_empty().unwrap());
+    }
+
+    #[tokio::test]
+    async fn recovery_probe_readmits_a_worker_once_it_answers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use stratum_router::worker_registry::WorkerHealth;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local worker fixture");
+        let address = listener.local_addr().expect("worker fixture address");
+        let up = Arc::new(AtomicBool::new(false));
+        let up_in_worker = Arc::clone(&up);
+        let worker_app = Router::new().route(
+            "/api/version",
+            axum::routing::get(move || {
+                let up = up_in_worker.load(Ordering::Relaxed);
+                async move {
+                    if up {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(listener, worker_app).await });
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(WorkerSpec::new("worker-0", format!("http://{address}")));
+        registry.set_health("worker-0", WorkerHealth::Unavailable);
+        let probe = tokio::spawn(probe_unavailable_workers(
+            Arc::downgrade(&registry),
+            reqwest::Client::new(),
+            Duration::from_millis(10),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Unavailable));
+
+        up.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.health("worker-0") != Some(WorkerHealth::Degraded) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker readmitted after it answers");
+
+        drop(registry);
+        tokio::time::timeout(Duration::from_secs(5), probe)
+            .await
+            .expect("probe stops with the registry")
+            .expect("probe does not panic");
+        worker.abort();
     }
 
     #[tokio::test]

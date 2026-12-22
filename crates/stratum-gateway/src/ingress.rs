@@ -31,6 +31,7 @@ use serde_json::json;
 
 use stratum_replay::event_log::AppendOnlyEventLog;
 use stratum_router::backpressure::{BackpressureController, RouterSlaClass};
+use stratum_router::cache_hit_index::DEFAULT_MAX_BLOCKS;
 use stratum_router::http_signals_provider::HttpSignalsProvider;
 use stratum_router::router::{
     route_and_log, RoundRobinRouter, RouterError, RouterStrategy, RoutingDecision, WorkerSpec,
@@ -221,6 +222,24 @@ impl AppState {
         initial_workers: Vec<WorkerSpec>,
         cache_oracle_base_url: impl Into<String>,
     ) -> Self {
+        Self::with_prefix_blocks(
+            node_id,
+            event_log_path,
+            initial_workers,
+            cache_oracle_base_url,
+            DEFAULT_MAX_BLOCKS,
+        )
+    }
+
+    /// Same as [`AppState::with_semantic_router`], but remembering
+    /// `prefix_blocks` prompt blocks per worker.
+    pub fn with_prefix_blocks(
+        node_id: impl Into<Arc<str>>,
+        event_log_path: impl AsRef<std::path::Path>,
+        initial_workers: Vec<WorkerSpec>,
+        cache_oracle_base_url: impl Into<String>,
+        prefix_blocks: usize,
+    ) -> Self {
         let node_id = node_id.into();
         let (event_log, worker_client) = Self::open_log_and_client(event_log_path, &node_id);
 
@@ -247,11 +266,10 @@ impl AppState {
 
         let backpressure = Arc::new(BackpressureController::with_defaults());
 
-        let router = Arc::new(SemanticRouter::new(
-            Arc::clone(&registry),
-            signals_provider,
-            backpressure,
-        ));
+        let router = Arc::new(
+            SemanticRouter::new(Arc::clone(&registry), signals_provider, backpressure)
+                .with_prefix_blocks(prefix_blocks),
+        );
 
         Self {
             rate_limiter: Arc::new(RateLimiter::with_defaults()),

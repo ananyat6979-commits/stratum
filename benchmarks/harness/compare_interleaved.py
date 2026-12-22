@@ -5,7 +5,7 @@ WHY INTERLEAVED, NOT TWO SEPARATE RUNS
 ========================================
 This machine has documented, severe latency variance from background
 load/thermal/scheduling noise (2.8s-337s observed for the identical
-prompt against real inference, see benchmarks/README.md and skills.md).
+prompt against real inference).
 Two sequential runs: benchmark A, then benchmark B, would each be
 exposed to whatever the machine happened to be doing during that run's
 window, and a real difference between strategies could easily be

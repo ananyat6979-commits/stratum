@@ -64,7 +64,7 @@ impl LogicalClock {
     /// This is the standard fetch_add semantic (post-increment in C++
     /// terms: "i++" returns old value, then increments). Document this
     /// explicitly because confusing pre/post semantics causes off-by-one
-    /// errors in timestamp assignment -- see skills.md Failures Hall of Fame.
+    /// errors in timestamp assignment.
     pub fn tick(&self) -> u64 {
         self.value.fetch_add(1, Ordering::SeqCst)
     }

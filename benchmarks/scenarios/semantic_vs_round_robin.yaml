@@ -15,7 +15,7 @@
 # round-robin, resulting in better real inference latency). That is a
 # separate, larger benchmark requiring real Ollama inference, which on
 # this hardware has documented severe variance (2.8s-337s for an
-# identical prompt, see skills.md / benchmarks/README.md) and needs a
+# identical prompt) and needs a
 # deliberately larger sample size to say anything meaningful. See
 # docs/SCOPE.md's "Immediate next step" section for that distinction.
 #

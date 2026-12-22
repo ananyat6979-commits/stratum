@@ -48,7 +48,7 @@ The input excludes subprocess startup, redb reads, Rust deserialization, report 
 
 ## Interpreting the CPU experiment
 
-The [checkpoint](../benchmarks/harness/phase2_full_run.json) has 2,000 completed and 2,088 skipped pairs. The sum of semantic minus round-robin times is -813.243 seconds. Dividing by the completed count gives -0.4066 seconds per completed pair. The final e-value of 0.1601 falls below 20 at alpha 0.05. The run found no statistically detectable benefit. It also cannot establish equal performance.
+The [checkpoint](../benchmarks/harness/phase2_full_run.json) has 2,000 completed and 2,088 skipped pairs. The sum of semantic minus round-robin times is -813.243 seconds. Dividing by the completed count gives -0.4066 seconds per completed pair. The final e-value of 0.1601 falls below 20 at alpha 0.05. The run found no statistically detectable benefit. It also cannot establish equal performance. Both worker URLs very likely pointed at one Ollama, so routing had nothing to change. See [the shared backend note](SCOPE.md#phase-2-semanticrouter-routing-quality-benchmark-complete-honest-null-result).
 
 The two arms shared request bodies and alternated submission order. The historical gateway did not forward the requested generation cap. The checkpoint cannot reconstruct actual token counts, the full variance, individual failure causes or the missing pairs. Skipping 51.1% of attempts makes any inference about all traffic particularly uncertain. Keep new runs separate. Record per-arm status, prompt family, worker, ordering, generated token count and latency before reducing observations to a checkpoint.
 

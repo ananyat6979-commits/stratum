@@ -8,7 +8,7 @@ WHY THIS EXISTS
 Phase 2 measures a real, unknown effect (does SemanticRouter's
 cache-hit routing reduce end-to-end latency against real Ollama
 inference) under severe, already-documented noise (2.8s-337s for an
-identical prompt, see skills.md / benchmarks/README.md). Two honest
+identical prompt). Two honest
 options existed: guess a fixed sample size and hope it's enough (the
 mistake this project has repeatedly corrected for elsewhere,
 alpha=0.10's placeholder rate being the closest precedent), or use a

@@ -1,6 +1,6 @@
 # ADR-011: Refresh Worker Health Timestamp on Every Success
 
-**Status**: Accepted
+**Status**: Accepted. The unused `mark_stale_unavailable` was removed on 2026-12-22. Success still refreshes the timestamp.
 **Date**: 2026-08-31
 **Deciders**: Project owner
 

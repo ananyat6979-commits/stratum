@@ -1,5 +1,7 @@
 //! LinUCB contextual bandit for adaptive routing weight learning.
 //!
+//! Not connected: the router uses fixed weights and never calls this module.
+//!
 //! The bandit learns which routing signal weights (cache_hit_prob,
 //! inverse_latency, sla_affinity, pressure_avoidance) produce the
 //! best outcomes (lowest latency, highest cache hit rate) over time.
@@ -12,8 +14,7 @@
 //! (the UCB term) that prevents premature convergence to a local optimum.
 //!
 //! Regret bound: O(√(d·T·log³(T/δ))) where d=4 (feature dimension).
-//! With d=4, convergence is fast — approximately 200-400 requests per
-//! arm to reach near-optimal weights.
+//! Its convergence speed on this problem has not been measured.
 //!
 //! # Reference
 //! Li et al. (2010). "A Contextual-Bandit Approach to Personalized News

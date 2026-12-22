@@ -93,15 +93,14 @@ not listed are unchanged.
 | Phase | Benchmark | Compares |
 |-------|-----------|----------|
 | 0/1 | `gateway_baseline_round_robin` | Absolute gateway overhead, no inference |
-| 2 | `routing_semantic_vs_roundrobin` | Semantic router cache hit rate + latency |
-| 3 | `scheduler_sjcf_vs_fcfs` | SJCF vs FCFS on Zipfian length distributions |
-| 4+ | Per-chaos-mode recovery benchmarks | MTTF/MTTR per failure mode |
+| 1 | `semantic_vs_round_robin` | Routing overhead of the two strategies, with a stub worker |
+| 2 | `phase2_runner.py` | End-to-end latency of the two strategies with real inference |
 
 ## What These Benchmarks Do NOT Measure (Yet)
 
 - Inference latency (no model running in Phase 0/1)
 - Multi-worker load balancing effectiveness (no workers)
-- KV cache hit rate improvement (no FAISS index)
+- KV cache hit rate improvement (the recorded runs did not measure it)
 - NUMA memory bandwidth effects (no NUMA hardware / emulation configured)
 
 These are explicitly deferred and documented here so the scope of each

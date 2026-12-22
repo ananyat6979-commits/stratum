@@ -179,8 +179,7 @@ class TestKnownLimitations:
         WORSE than naive last-value on a stable (non-trending) signal --
         it should degrade gracefully to approximately last-value, not
         introduce noise. This is the honest, achievable claim given
-        the current scrape interval; the stronger 39% RMSE improvement
-        claim requires the scrape-interval fix in ADR-007.
+        the current scrape interval, see ADR-007.
         """
         p = KvPressurePredictor(alpha=0.3, beta=0.1)
         stable_value = 0.6

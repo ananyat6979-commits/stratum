@@ -1,11 +1,13 @@
-//! Request signing for deterministic replay.
+//! Request identifiers for the replay event log.
 //!
 //! Every request that enters STRATUM is assigned a `replay_key` at ingress.
 //! This key is the primary identifier in the replay event log and must satisfy:
 //!
 //! 1. **Determinism**: identical inputs → identical key, always, forever
-//! 2. **Collision resistance**: different requests → different keys with overwhelming probability  
-//! 3. **Efficiency**: signing adds <10μs overhead (enforced by Criterion benchmark)
+//! 2. **Collision resistance**: different requests → different keys with overwhelming probability
+//!
+//! The key is an unkeyed hash. It identifies a request and does not authenticate
+//! it: anyone who knows the inputs can compute it.
 //!
 //! The key is SHA-256(ingress_timestamp_ns_le || body_sha256 || node_id_utf8),
 //! hex-encoded to 64 characters.
@@ -26,7 +28,6 @@ use sha2::{Digest, Sha256};
 /// # Determinism guarantee
 /// This function is pure. It has no side effects and no external dependencies.
 /// Given identical inputs it always produces identical output.
-/// This invariant is property-tested in `tests/signing_determinism.rs`.
 ///
 /// # Cancellation safety
 /// Synchronous. Cannot be cancelled.

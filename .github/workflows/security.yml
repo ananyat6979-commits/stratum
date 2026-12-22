@@ -60,20 +60,18 @@ jobs:
         run: govulncheck ./...
 
   python-audit:
-    name: Python dependency audit (${{ matrix.service }})
+    name: Python dependency audit (${{ matrix.project }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        service:
-          - cache-oracle
-          - experiment-engine
-          - eval-fabric
-          - synthgen
-          - reliability-model
+        project:
+          - services/cache-oracle
+          - services/experiment-engine
+          - benchmarks/harness
     defaults:
       run:
-        working-directory: services/${{ matrix.service }}
+        working-directory: ${{ matrix.project }}
     steps:
       - uses: actions/checkout@v4
 
@@ -81,12 +79,7 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Sync dependencies
-        run: |
-          if [ -f uv.lock ]; then
-            uv sync --locked --dev --no-install-project
-          else
-            uv sync --dev --no-install-project
-          fi
+        run: uv sync --locked --dev --no-install-project
 
       - name: Audit installed dependencies against PyPI advisory database
         run: |

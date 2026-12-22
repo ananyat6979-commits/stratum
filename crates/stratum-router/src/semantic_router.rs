@@ -12,8 +12,7 @@
 //! 3. If a session_id is present, try affinity routing via jump consistent hash,
 //!    route to the affinity worker if it's healthy and its pressure is < 0.8
 //! 4. Otherwise, if no worker has enough oracle observations to be trusted,
-//!    fall back to round-robin so load distribution isn't silently disabled
-//!    during the cold-start window
+//!    choose the one with the fewest unfinished requests, rotating ties
 //! 5. Otherwise, fetch oracle signals for all routable workers and score them
 //! 6. Select the highest-scoring worker via best_candidates(), rotating ties
 //!
@@ -314,19 +313,29 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
         // index 0, silently disabling load distribution during the exact
         // window (cold start, cache empty) where it matters most. This is
         // a regression versus RoundRobinRouter, the strategy being replaced.
-        // Fall back to the same round-robin pattern until the oracle warms up.
+        // Balance unfinished requests instead until the oracle warms up.
         let any_warmed = oracle_signals
             .iter()
             .any(|s| s.n_observations >= MIN_ORACLE_PULLS);
 
         if !any_warmed {
-            let idx = self
+            // Load is counted here, so it can be trusted without the oracle.
+            // Plain rotation would keep giving a slow worker half the requests.
+            let in_flight: Vec<usize> = worker_ids
+                .iter()
+                .map(|id| self.registry.in_flight(id))
+                .collect();
+            let least = in_flight.iter().min().copied().unwrap_or(0);
+            let idle: Vec<usize> = (0..routable.len())
+                .filter(|&i| in_flight[i] == least)
+                .collect();
+            let turn = self
                 .rotation
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize
-                % routable.len();
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let idx = idle[turn as usize % idle.len()];
             return Ok(RoutingDecision {
                 score: 1.0,
-                reason: "fallback:round_robin_pre_warmup".to_string(),
+                reason: "fallback:least_in_flight_pre_warmup".to_string(),
                 worker: routable[idx].clone(),
                 // Pre-warmup fallback exists precisely because no
                 // worker's oracle signals are trustworthy yet,
@@ -438,6 +447,23 @@ mod tests {
     }
 
     #[test]
+    fn pre_warmup_fallback_avoids_the_busier_worker() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let workers = test_workers(2);
+        workers.iter().for_each(|w| registry.register(w.clone()));
+        let _busy = registry.track_dispatch("worker-0");
+        let router = SemanticRouter::new(
+            registry,
+            Arc::new(MockSignalsProvider::unwarmed()),
+            Arc::new(BackpressureController::with_defaults()),
+        );
+        for _ in 0..4 {
+            let decision = router.route("key", "prompt", &workers).unwrap();
+            assert_eq!(decision.worker.worker_id, "worker-1");
+        }
+    }
+
+    #[test]
     fn routes_to_highest_scoring_worker() {
         let router = test_router(MockSignalsProvider::warmed(RoutingSignals {
             cache_hit_prob: 0.9,
@@ -484,7 +510,7 @@ mod tests {
 
         let decision = router.route("key", "some prompt", &workers).unwrap();
 
-        assert_eq!(decision.reason, "fallback:round_robin_pre_warmup");
+        assert_eq!(decision.reason, "fallback:least_in_flight_pre_warmup");
         assert!(decision.oracle_snapshot.is_none());
     }
 

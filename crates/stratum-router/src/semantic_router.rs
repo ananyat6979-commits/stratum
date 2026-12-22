@@ -15,7 +15,7 @@
 //!    fall back to round-robin so load distribution isn't silently disabled
 //!    during the cold-start window
 //! 5. Otherwise, fetch oracle signals for all routable workers and score them
-//! 6. Select the highest-scoring worker via select_best_worker()
+//! 6. Select the highest-scoring worker via select_best_with_score()
 //! 7. Update the LinUCB bandit with the routing decision (deferred, actual
 //!    reward requires observing the outcome, so bandit.update() is called by
 //!    the caller after the inference completes, not here)
@@ -33,7 +33,7 @@ use crate::backpressure::{BackpressureController, BackpressureDecision, RouterSl
 use crate::cache_hit_index::CacheHitIndex;
 use crate::consistent_hash::affinity_bucket;
 use crate::router::{RouterError, RouterStrategy, RoutingDecision, WorkerSpec};
-use crate::scoring::{select_best_worker, RoutingSignals, ScoreWeights};
+use crate::scoring::{select_best_with_score, RoutingSignals, ScoreWeights};
 use crate::worker_registry::{WorkerHealth, WorkerRegistry};
 
 /// Minimum number of oracle observations before trusting oracle signals.
@@ -312,7 +312,7 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
         // FIX 2: pre-warmup fallback. If NO worker has enough oracle
         // observations to be trusted, score-based selection would compare
         // identical neutral() signals across every candidate, and
-        // select_best_worker's strict `>` tie-break pins every request to
+        // select_best_with_score's strict `>` tie-break pins every request to
         // index 0, silently disabling load distribution during the exact
         // window (cold start, cache empty) where it matters most. This is
         // a regression versus RoundRobinRouter, the strategy being replaced.
@@ -360,18 +360,10 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
             })
             .collect();
 
-        let best_idx = select_best_worker(&routable, &signals_vec, &weights)
+        let (best_idx, score) = select_best_with_score(&routable, &signals_vec, &weights)
             .ok_or(RouterError::NoWorkersAvailable)?;
 
         let worker = routable[best_idx].clone();
-        let score = {
-            let max_latency = signals_vec
-                .iter()
-                .map(|s| s.predicted_latency_ms)
-                .fold(f64::NEG_INFINITY, f64::max)
-                .max(1.0);
-            crate::scoring::compute_score(&signals_vec[best_idx], &weights, max_latency)
-        };
 
         Ok(RoutingDecision {
             score,

@@ -9,18 +9,14 @@
 //! Workers transition through three states:
 //!   Healthy → Degraded → Unavailable → Healthy
 //!
-//! Degraded workers still receive traffic but at reduced weight.
+//! Degraded workers remain routable. Affinity requires a healthy worker.
 //! Unavailable workers are excluded from routing until they recover.
 //!
-//! State transitions are driven by:
-//! - Explicit health check results (HTTP /health endpoint polling)
-//! - Implicit signals from routing outcomes (consecutive timeouts → Degraded)
-//!
-//! Phase 3 implements explicit health checking. For now, all registered
-//! workers are assumed Healthy. the router trusts the operator to
-//! deregister workers that are actually down.
+//! The gateway records dispatch outcomes. An unavailable worker cannot
+//! receive another dispatch, so recovery needs an explicit health update
+//! or registry recreation. The gateway has no background health probe.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -32,14 +28,14 @@ pub enum WorkerHealth {
     /// Worker is responding normally. Full routing weight.
     Healthy,
     /// Worker is responding but degraded (high latency, high error rate).
-    /// Still receives traffic at reduced weight.
+    /// Still eligible for fallback and scored routing.
     Degraded,
     /// Worker is not responding. Excluded from routing.
     Unavailable,
 }
 
 impl WorkerHealth {
-    /// Routing weight multiplier. Used to deprioritize degraded workers.
+    /// Suggested weight multiplier. The semantic scorer does not apply it.
     pub fn weight_multiplier(&self) -> f64 {
         match self {
             Self::Healthy => 1.0,
@@ -130,7 +126,7 @@ impl WorkerEntry {
 /// the registry state.
 #[derive(Debug, Default)]
 pub struct WorkerRegistry {
-    workers: RwLock<HashMap<String, WorkerEntry>>,
+    workers: RwLock<BTreeMap<String, WorkerEntry>>,
 }
 
 impl WorkerRegistry {
@@ -142,9 +138,11 @@ impl WorkerRegistry {
     /// its entry is updated with the new spec (but health state is preserved).
     pub fn register(&self, spec: WorkerSpec) {
         let mut workers = self.workers.write().unwrap();
-        workers
-            .entry(spec.worker_id.clone())
-            .or_insert_with(|| WorkerEntry::new(spec));
+        if let Some(entry) = workers.get_mut(&spec.worker_id) {
+            entry.spec = spec;
+        } else {
+            workers.insert(spec.worker_id.clone(), WorkerEntry::new(spec));
+        }
     }
 
     /// Deregister a worker by ID. Removes it from routing immediately.
@@ -154,7 +152,8 @@ impl WorkerRegistry {
     }
 
     /// Return all routable workers (Healthy or Degraded) as `WorkerSpec`s.
-    /// Unavailable workers are excluded.
+    /// Unavailable workers are excluded. Worker ID order keeps tie-breaking
+    /// and cold-start rotation stable across restarts for the same membership.
     pub fn routable_workers(&self) -> Vec<WorkerSpec> {
         let workers = self.workers.read().unwrap();
         workers
@@ -257,6 +256,23 @@ mod tests {
         assert_eq!(registry.len(), 2);
         let routable = registry.routable_workers();
         assert_eq!(routable.len(), 2);
+    }
+
+    #[test]
+    fn reregister_updates_endpoint_and_preserves_health_and_order() {
+        let registry = WorkerRegistry::new();
+        registry.register(spec("worker-1"));
+        registry.register(spec("worker-0"));
+        for _ in 0..3 {
+            registry.record_failure("worker-0");
+        }
+        registry.register(WorkerSpec::new("worker-0", "http://127.0.0.1:11435"));
+        let workers = registry.routable_workers();
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0].worker_id, "worker-0");
+        assert_eq!(workers[0].address, "http://127.0.0.1:11435");
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Degraded));
+        assert_eq!(workers[1].worker_id, "worker-1");
     }
 
     #[test]

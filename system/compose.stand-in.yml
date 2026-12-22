@@ -1,0 +1,25 @@
+# Replaces both model servers with stand-ins of known speed, which shows the
+# limits of the gateway and DocMind instead of the limits of a model on a CPU.
+#
+#   docker compose -f system/compose.yml -f system/compose.stand-in.yml up --build --wait
+
+x-stand-in: &stand-in
+  image: python:3.13-alpine
+  entrypoint: [python, /system/stand_in_worker.py]
+  command: ["--seconds", "${STAND_IN_SECONDS:-0.5}", "--slots", "${WORKER_SLOTS:-4}"]
+  init: true
+  volumes: [./stand_in_worker.py:/system/stand_in_worker.py:ro]
+  healthcheck:
+    test: [CMD, wget, -qO-, http://127.0.0.1:11434/api/version]
+    interval: 2s
+    timeout: 5s
+    retries: 20
+
+services:
+  # Nothing to download, so this step ends at once.
+  model:
+    image: python:3.13-alpine
+    entrypoint: ["true"]
+    command: []
+  worker-0: *stand-in
+  worker-1: *stand-in

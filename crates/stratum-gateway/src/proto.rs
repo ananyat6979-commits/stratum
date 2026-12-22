@@ -37,15 +37,14 @@ fn default_max_tokens() -> i32 {
 }
 
 /// Converts the internal hand-written [`InternalSlaClass`] (used for
-/// priority-queue ordering in the router) to the generated proto
+/// rate limiting) to the generated proto
 /// [`SlaClass`] (used for wire transmission).
 ///
 /// These are deliberately separate types: the internal enum's variant
 /// order encodes priority (`Batch < Interactive < Realtime`) via
 /// `#[repr(u8)]` discriminants, which the proto enum's wire-stable
 /// numbering must not be coupled to. Proto enum numbering is a wire
-/// contract; internal enum ordering is an implementation detail of the
-/// priority queue. Conflating them would mean a wire-format change
+/// contract; internal enum ordering is an implementation detail. Conflating them would mean a wire-format change
 /// (adding a new SLA tier) could silently break priority ordering.
 fn to_proto_sla_class(internal: InternalSlaClass) -> SlaClass {
     match internal {

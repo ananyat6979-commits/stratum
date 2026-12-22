@@ -2,9 +2,10 @@
 //!
 //! Every request is assigned an [`SlaClass`] at ingress based on the
 //! `Authorization` header tier. SLA class drives:
-//! - Priority queuing in the router (REALTIME > INTERACTIVE > BATCH)
-//! - Routing score weighting (higher SLA → stronger pressure avoidance)
 //! - Token bucket allocation (separate buckets per SLA class)
+//!
+//! There is no queue. A request over its class limit is refused, not delayed,
+//! and the class does not change how workers are scored.
 //!
 //! # Assignment Rules
 //! | Authorization prefix | SLA class   |
@@ -13,14 +14,12 @@
 //! | `Bearer ia-`         | INTERACTIVE |
 //! | `Bearer bt-` or none | BATCH       |
 //!
-//! The prefix convention is internal. External clients are issued tokens
-//! with the appropriate prefix by the auth service. The gateway treats
-//! the prefix as the authoritative SLA signal — no other header is consulted.
+//! The gateway does not validate tokens, so any client can claim any class.
+//! That is acceptable only while it listens on loopback.
 
-/// SLA class for a request. Determines priority and routing behaviour.
+/// SLA class for a request. Selects its rate limits.
 ///
 /// Ordered: REALTIME > INTERACTIVE > BATCH.
-/// The `u8` representation is used for priority queue ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum SlaClass {
@@ -127,7 +126,6 @@ mod tests {
 
     #[test]
     fn sla_class_ordering_is_correct() {
-        // REALTIME must be highest priority for the priority queue to work
         assert!(SlaClass::Realtime > SlaClass::Interactive);
         assert!(SlaClass::Interactive > SlaClass::Batch);
     }

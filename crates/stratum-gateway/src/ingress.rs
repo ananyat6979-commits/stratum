@@ -279,7 +279,7 @@ impl AppState {
         // 120s, not 30s. Measured on real hardware: phi3:mini on this dev
         // machine (CPU-only inference, no GPU acceleration active per
         // Ollama's own startup log) takes ~83s total for a 69-token warm
-        // response (~1.1s/token, see skills.md). The original 30s was an
+        // response (~1.1s/token). The original 30s was an
         // unmeasured default set before any real inference workload existed
         // to calibrate against, every gateway-mediated request against a
         // real worker on this hardware would time out before Ollama could
@@ -976,7 +976,7 @@ mod tests {
             assert_eq!(
                 response.status(),
                 StatusCode::BAD_GATEWAY,
-                "request {i}: worker Degraded but still routable (weight_multiplier > 0)"
+                "request {i}: worker Degraded but still routable"
             );
         }
         assert_eq!(

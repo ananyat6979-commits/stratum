@@ -1,9 +1,7 @@
 //! Token bucket rate limiting, per SLA class.
 //!
 //! Each [`SlaClass`] gets an independent token bucket. This prevents
-//! high-volume BATCH traffic from starving REALTIME requests of capacity —
-//! the failure mode documented in the blueprint's backpressure design
-//! (separate buckets per SLA class with strict priority ordering).
+//! high-volume BATCH traffic from starving REALTIME requests of capacity.
 //!
 //! # Algorithm
 //! Standard token bucket: capacity `C`, refill rate `R` tokens/sec.

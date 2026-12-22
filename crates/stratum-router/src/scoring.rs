@@ -10,9 +10,8 @@
 //!
 //! where α + β + γ + δ = 1.0 (weights are normalized).
 //!
-//! Weights are learned by the LinUCB bandit in `bandit.rs`.
-//! Default weights are equal (0.25 each) — the bandit converges
-//! to optimal weights after ~200-400 requests per worker.
+//! Weights are fixed at 0.25 each. `bandit.rs` holds a LinUCB learner, but
+//! nothing calls it yet.
 //!
 //! # Signal Definitions
 //!
@@ -97,7 +96,7 @@ impl ScoreWeights {
         }
     }
 
-    /// Equal weights — the initial state before LinUCB has learned anything.
+    /// Equal weights, the default.
     pub fn equal() -> Self {
         Self::new(1.0, 1.0, 1.0, 1.0)
     }
@@ -125,7 +124,7 @@ impl Default for ScoreWeights {
 ///
 /// # Arguments
 /// * `signals` — the four oracle signals for this worker
-/// * `weights` — the current bandit weight vector
+/// * `weights` — the current weight vector
 /// * `max_latency_ms` — the maximum predicted latency across all workers,
 ///   used to normalize the latency component. Must be > 0.0.
 pub fn compute_score(signals: &RoutingSignals, weights: &ScoreWeights, max_latency_ms: f64) -> f64 {

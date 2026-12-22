@@ -11,7 +11,7 @@ message InferenceRequest {
   // Format: SHA256(timestamp_ns || body_hash || node_id), hex-encoded.
   string replay_key = 1;
   
-  // sla_class determines priority queuing and routing weight.
+  // sla_class selects the rate limits applied to the request.
   SlaClass sla_class = 2;
   
   // ingress_timestamp_ns is the wall clock at ingress, preserved for 

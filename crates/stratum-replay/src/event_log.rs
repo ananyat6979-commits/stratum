@@ -13,7 +13,7 @@
 //! Windows MSVC: lmdb-sys requires advapi32.lib (for
 //! InitializeSecurityDescriptor, SetSecurityDescriptorDacl) but does
 //! not declare this dependency. redb has identical operational semantics
-//! with zero C toolchain exposure. See skills.md.
+//! with zero C toolchain exposure.
 //!
 //! Keys:   (lamport_ts: u64, event_id: u128), redb TableDefinition
 //!         Ordered by (lamport_ts ASC, event_id ASC) automatically.

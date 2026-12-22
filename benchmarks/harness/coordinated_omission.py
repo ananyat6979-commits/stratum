@@ -1,28 +1,21 @@
 """
-Coordinated omission corrected HTTP load generator.
+Open-loop HTTP load generator that avoids coordinated omission.
 
-WHAT IS COORDINATED OMISSION
-=============================
-Standard load generators (wrk, locust in default mode, ab) exhibit
-coordinated omission: when the server is slow, the generator slows down
-its request rate to match, which means slow responses are undersampled
-in the latency distribution. The measured P99 appears lower than the
-actual P99 under sustained load because the measurement is biased toward
-only sampling latency when the server is fast.
+A closed-loop generator waits for each reply before sending the next request.
+When the server stalls, it stops sending, so the requests that would have
+suffered most are never measured (Tene 2015).
 
-Example: server stalls for 1 second. Standard generator: stops sending
-requests during the stall, measures 1 response at 1000ms, reports 1000ms
-as an outlier. CO-corrected generator: records that it *would have* sent
-10 requests during the stall (at 10 RPS), each of which would have
-experienced the full 1000ms wait, synthesizes 10 measurements of 1000ms.
+This generator draws Poisson arrival times in advance and sends each request at
+its own time, whether or not earlier ones have finished. Latency runs from the
+scheduled arrival to the end of the reply. A stall is therefore seen by every
+request that arrives during it, and no synthetic samples are added. Adding them
+here would count each stall twice.
 
-Gil Tene named and formalized this in 2015. HdrHistogram implements the
-correction. wrk2 implements it. This module implements it in pure Python
-against our gateway endpoint.
+Failed requests, including timeouts, are excluded from the latencies and counted
+in the error rate. Read the two together: a high error rate makes the latencies
+look better than the service was.
 
-REFERENCE
-=========
-Tene, G. (2015). "How NOT to measure latency."
+Reference: Tene, G. (2015). "How NOT to measure latency."
 https://www.infoq.com/presentations/latency-pitfalls
 """
 
@@ -30,21 +23,22 @@ from __future__ import annotations
 
 import asyncio
 import platform
+import random
 import socket
-import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 
 import httpx
 
+LATENCY_METHOD = "open_loop_from_scheduled_arrival"
+
 
 @dataclass
 class RawMeasurement:
-    """A single HTTP request measurement with CO correction metadata.
+    """A single HTTP request measurement.
 
-    intended_issue_time_s: when the request SHOULD have been issued
-        (based on Poisson schedule), used for CO correction.
+    intended_issue_time_s: when the Poisson schedule called for the request.
     actual_response_time_s: when the response actually completed.
     status_code: HTTP response status.
     error: if set, the request failed with this message (no status_code).
@@ -62,7 +56,7 @@ class RawMeasurement:
 
     @property
     def observed_latency_ms(self) -> float:
-        """Latency as seen by the client (may be artificially low under CO)."""
+        """Time from the scheduled arrival to the end of the reply."""
         return (self.actual_response_time_s - self.intended_issue_time_s) * 1000.0
 
     @property
@@ -85,18 +79,17 @@ class RawMeasurement:
 
 @dataclass
 class LoadResult:
-    """All measurements from a single load generation run.
-
-    co_corrected_latencies_ms contains the corrected latency set
-    used for all statistical analysis. raw_measurements is retained
-    for debugging and auditing.
-    """
+    """All measurements from a single load generation run, without warmup."""
 
     config: "LoadConfig"
     raw_measurements: list[RawMeasurement] = field(default_factory=list)
-    co_corrected_latencies_ms: list[float] = field(default_factory=list)
     start_wall_time: float = 0.0
     end_wall_time: float = 0.0
+
+    @property
+    def latencies_ms(self) -> list[float]:
+        """Latencies of the successful requests, used for all statistics."""
+        return [m.observed_latency_ms for m in self.raw_measurements if m.is_success]
 
     @property
     def duration_s(self) -> float:
@@ -118,9 +111,7 @@ class LoadResult:
 
     @property
     def actual_rps(self) -> float:
-        if self.duration_s <= 0:
-            return 0.0
-        return self.n_requests_sent / self.duration_s
+        return self.n_requests_sent / self.config.duration_seconds
 
 
 @dataclass
@@ -140,117 +131,80 @@ class LoadConfig:
     content_type: str = "application/json"
     timeout_s: float = 10.0
     expected_status_codes: Optional[set[int]] = None
+    arrival_seed: int = 0
     # Derived/populated automatically at run time
     hostname: str = field(default_factory=socket.gethostname)
     os_platform: str = field(default_factory=platform.platform)
     python_version: str = field(default_factory=platform.python_version)
 
 
-def _apply_co_correction(
-    measurements: list[RawMeasurement],
-    inter_arrival_time_s: float,
-    max_phantom_latency_s: float = 5.0,
-) -> list[float]:
-    corrected: list[float] = []
-
-    for m in measurements:
-        if not m.is_success:
-            continue
-
-        # Always include the actual observed latency
-        actual_latency_ms = m.observed_latency_ms
-        corrected.append(actual_latency_ms)
-
-        # CO correction: synthesize phantom measurements for requests
-        # that would have been issued during the slow period
-        phantom_issue_time = m.intended_issue_time_s + inter_arrival_time_s
-        while (phantom_issue_time < m.actual_response_time_s and
-               m.actual_response_time_s - phantom_issue_time < max_phantom_latency_s):  # ADD THIS GUARD
-            phantom_latency_ms = (m.actual_response_time_s - phantom_issue_time) * 1000.0
-            corrected.append(phantom_latency_ms)
-            phantom_issue_time += inter_arrival_time_s
-    return corrected
+def poisson_arrivals(rate_rps: float, duration_s: float, seed: int) -> list[float]:
+    """Arrival offsets in seconds, with exponentially distributed gaps."""
+    rng = random.Random(seed)
+    arrivals: list[float] = []
+    offset = rng.expovariate(rate_rps)
+    while offset < duration_s:
+        arrivals.append(offset)
+        offset += rng.expovariate(rate_rps)
+    return arrivals
 
 
-async def _run_load_async(config: LoadConfig) -> LoadResult:
-    """Core async load generation loop."""
+async def run_load_async(
+    config: LoadConfig, transport: Optional[httpx.AsyncBaseTransport] = None
+) -> LoadResult:
+    """Send the whole schedule and wait for every reply or timeout."""
     result = LoadResult(config=config)
-    inter_arrival_time_s = 1.0 / config.arrival_rate_rps
-
     headers = {"content-type": config.content_type}
     if config.auth_header:
         headers["authorization"] = config.auth_header
 
-    result.start_wall_time = time.monotonic()
-    run_start = result.start_wall_time
-    warmup_end = run_start + config.warmup_seconds
-    run_end = run_start + config.warmup_seconds + config.duration_seconds
+    arrivals = poisson_arrivals(
+        config.arrival_rate_rps,
+        config.warmup_seconds + config.duration_seconds,
+        config.arrival_seed,
+    )
+    # A pool limit would make requests wait inside the generator.
+    limits = httpx.Limits(max_connections=None)
 
-    # Schedule counter: how many requests should have been issued by now
-    next_issue_time = run_start
-    warmup_measurements: list[RawMeasurement] = []
+    async with httpx.AsyncClient(
+        timeout=config.timeout_s, limits=limits, transport=transport
+    ) as client:
 
-    async with httpx.AsyncClient(timeout=config.timeout_s) as client:
-        while True:
-            now = time.monotonic()
-
-            if now >= run_end:
-                break
-
-            if now < next_issue_time:
-                # Sleep until the next scheduled issue time
-                await asyncio.sleep(next_issue_time - now)
-                now = time.monotonic()
-
-            intended = next_issue_time
-            next_issue_time += inter_arrival_time_s
-
+        async def send(intended: float) -> RawMeasurement:
+            await asyncio.sleep(intended - time.monotonic())
+            status_code: Optional[int] = None
+            error: Optional[str] = None
             try:
                 response = await client.post(
-                    config.target_url,
-                    content=config.request_body,
-                    headers=headers,
+                    config.target_url, content=config.request_body, headers=headers
                 )
-                measurement = RawMeasurement(
-                    intended_issue_time_s=intended,
-                    actual_response_time_s=time.monotonic(),
-                    status_code=response.status_code,
-                    expected_status_codes=config.expected_status_codes,
-                )
-            except Exception as e:
-                measurement = RawMeasurement(
-                    intended_issue_time_s=intended,
-                    actual_response_time_s=time.monotonic(),
-                    status_code=None,
-                    error=str(e),
-                    expected_status_codes=config.expected_status_codes,
-                )
+                status_code = response.status_code
+            except httpx.HTTPError as e:
+                error = f"{type(e).__name__}: {e}"
+            return RawMeasurement(
+                intended_issue_time_s=intended,
+                actual_response_time_s=time.monotonic(),
+                status_code=status_code,
+                error=error,
+                expected_status_codes=config.expected_status_codes,
+            )
 
-            if now < warmup_end:
-                # Warmup period: collect but don't include in final results
-                warmup_measurements.append(measurement)
-            else:
-                result.raw_measurements.append(measurement)
+        result.start_wall_time = time.monotonic()
+        measurements = await asyncio.gather(
+            *(send(result.start_wall_time + offset) for offset in arrivals)
+        )
+        result.end_wall_time = time.monotonic()
 
-    result.end_wall_time = time.monotonic()
-    result.co_corrected_latencies_ms = _apply_co_correction(
-        result.raw_measurements,
-        inter_arrival_time_s,
-    )
-
-    n_warmup = len(warmup_measurements)
-    n_warmup_success = sum(1 for m in warmup_measurements if m.is_success)
+    warmup_end = result.start_wall_time + config.warmup_seconds
+    warmup = [m for m in measurements if m.intended_issue_time_s < warmup_end]
+    result.raw_measurements = list(measurements[len(warmup) :])
     print(
-        f"  Warmup: {n_warmup} requests, {n_warmup_success} succeeded "
+        f"  Warmup: {len(warmup)} requests, {sum(m.is_success for m in warmup)} succeeded "
         f"({config.warmup_seconds}s excluded from results)"
     )
-
     return result
 
 
 def run_load(config: LoadConfig) -> LoadResult:
-    """Run a load generation session and return CO-corrected measurements.
-
-    This is the main entry point. Runs the async loop in a new event loop.
-    """
-    return asyncio.run(_run_load_async(config))
+    """Run a load generation session in a new event loop."""
+    return asyncio.run(run_load_async(config))

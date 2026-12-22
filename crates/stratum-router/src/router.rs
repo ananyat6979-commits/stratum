@@ -2,7 +2,7 @@
 //!
 //! # Design
 //! `RouterStrategy` is the core abstraction. Every routing algorithm,
-//! round-robin, semantic cache-aware, bandit-weighted, implements this
+//! round-robin or semantic cache-aware, implements this
 //! one trait. The gateway calls `route()` and gets back a worker ID and
 //! a routing score. It does not know which strategy is active.
 //!

@@ -16,9 +16,6 @@
 //!    during the cold-start window
 //! 5. Otherwise, fetch oracle signals for all routable workers and score them
 //! 6. Select the highest-scoring worker via best_candidates(), rotating ties
-//! 7. Update the LinUCB bandit with the routing decision (deferred, actual
-//!    reward requires observing the outcome, so bandit.update() is called by
-//!    the caller after the inference completes, not here)
 //!
 //! # WorkerSignalsProvider
 //! The oracle signals come from a trait, not a direct call to the Python
@@ -144,7 +141,7 @@ impl<P: WorkerSignalsProvider> SemanticRouter<P> {
         }
     }
 
-    /// Update the routing score weights (called by the bandit after convergence).
+    /// Replace the routing score weights. Nothing calls this in production yet.
     pub fn update_weights(&self, weights: ScoreWeights) {
         *self.weights.write().unwrap() = weights;
     }

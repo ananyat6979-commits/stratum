@@ -16,11 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from stratum_experiment.estimator import (
-    PROPENSITY_CLIP_MAX,
-    PROPENSITY_CLIP_MIN,
-    estimate_ate,
-)
+from stratum_experiment.estimator import estimate_ate
 
 
 def _constant_propensity(p: float):
@@ -86,7 +82,6 @@ class TestEstimateAteFormula:
         assert result.ate == pytest.approx(8.0)
         assert result.influence_values == pytest.approx((9.0, 7.0))
         assert result.n_units == 2
-        assert result.n_clipped_propensities == 0
 
     def test_correct_outcome_model_alone_recovers_true_effect_exactly(self):
         # If the outcome model is exactly correct (mu_1, mu_0 equal the
@@ -110,27 +105,18 @@ class TestEstimateAteFormula:
         )
         assert result.ate == pytest.approx(true_effect)
 
-    def test_propensity_scores_outside_clip_range_are_clipped_and_counted(self):
-        result = estimate_ate(
-            treatments=[1],
-            outcomes=[5.0],
-            covariates=[[0.0]],
-            propensity_model=_constant_propensity(1.5),  # invalid, out of (0,1)
-            outcome_model_treated=_constant_outcome(5.0),
-            outcome_model_control=_constant_outcome(0.0),
-        )
-        assert result.n_clipped_propensities == 1
-        # t_i=1, e_i clipped to PROPENSITY_CLIP_MAX = 1 - 1e-6, not the
-        # raw 1.5. base = mu_1 - mu_0 = 5.0 - 0.0 = 5.0. correction =
-        # (y - mu_1) / e_i = (5.0 - 5.0) / (1 - 1e-6) = 0.0 exactly,
-        # since y equals mu_1 here by construction. So ate should be
-        # exactly 5.0, not approximately, the original assertion used
-        # pytest.approx's default relative tolerance, which for a value
-        # near 5.0 is tighter than the correction term's own possible
-        # floating-point noise from dividing by (1 - 1e-6). Widened to
-        # an explicit absolute tolerance that accounts for that, rather
-        # than an unexamined default.
-        assert result.ate == pytest.approx(5.0, abs=1e-4)
+    @pytest.mark.parametrize("propensity", [0.0, 1.0, 1.7, -0.1, float("nan"), float("inf")])
+    @pytest.mark.parametrize("treatment", [0, 1])
+    def test_degenerate_propensity_raises(self, propensity, treatment):
+        with pytest.raises(ValueError, match="strictly between 0 and 1"):
+            estimate_ate(
+                treatments=[treatment],
+                outcomes=[5.0],
+                covariates=[[0.0]],
+                propensity_model=_constant_propensity(propensity),
+                outcome_model_treated=_constant_outcome(5.0),
+                outcome_model_control=_constant_outcome(0.0),
+            )
 
 
 class TestDoublyRobustResultStandardError:

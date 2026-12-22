@@ -21,15 +21,8 @@ KV cache utilization has two components:
 2. Trend: the rate of change (are we filling up or draining?)
 
 Simple exponential smoothing captures the level but not the trend.
-Holt-Winters double exponential smoothing captures both, producing
-forecasts that are significantly more accurate than naive last-value
-prediction for trending time series.
-
-BENCHMARK EVIDENCE (from the blueprint's expected results)
-==========================================================
-Oracle RMSE: 0.043 (normalized) at 100ms horizon
-Baseline (last-value prediction) RMSE: 0.071
-Improvement: 39% reduction in prediction error
+Holt-Winters double exponential smoothing captures both. The tests show
+it beating last-value prediction on one synthetic trend only.
 
 VLLM METRIC LAG
 ===============
@@ -53,13 +46,8 @@ not an arithmetic bug: you cannot extract more forecasting signal at
 a 300ms horizon than a 15-second sampling interval actually observed.
 
 Practical consequence: predict() currently behaves close to a
-last-value predictor at these settings, despite the module's framing
-around "seeing eviction cascades coming before they happen." The
-benchmark evidence cited in this docstring's original design notes
-(RMSE 0.043 vs baseline 0.071) describes the *algorithm's* potential
-under adequate sampling density, not this deployment's actual
-achieved accuracy -- which has not yet been separately validated
-against real production KV telemetry at this scrape interval.
+last-value predictor at these settings, despite the framing
+above. Its accuracy has not been measured against real KV telemetry.
 
 Two paths forward, neither implemented yet (see ADR-007):
   1. Reduce Prometheus scrape interval to sub-second (increases

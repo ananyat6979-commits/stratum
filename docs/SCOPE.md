@@ -58,11 +58,13 @@ payloads as undecodable. Preserve the original reader alongside old logs.
 
 | Component | Status | Why |
 |---|---|---|
-| `stratum-raft` | Empty crate (`Cargo.toml` + doc-comment-only `lib.rs`) | Not started. Config-plane consensus is real, useful work, but lower priority than finishing what's already 80% wired (see Next below). |
-| `stratum-scheduler` | Empty crate | **Structurally blocked**, not just "not yet started": the design (NUMA-aware, predicted-length scheduling) requires backend-internal scheduling hooks (a forkable scheduler, block-table access) that this project's actual inference backend, Ollama, does not expose. This phase needs either a backend change (e.g. a real vLLM deployment) or a redesign around what Ollama can actually offer, before implementation makes sense. |
-| `stratum-chaos` | Empty crate | Not started. A reduced taxonomy (process-kill, partition simulation) is achievable against Ollama; the original design's backend-internal fault modes (KV eviction storm, attention OOM) are not, for the same reason as the scheduler. |
-| `eval-fabric`, `reliability-model`, `synthgen` (Python) | `pyproject.toml` only, zero implementation files | Not started. No `cusum.py`, `survival.py` exist. Any prior document citing these paths at a specific proficiency level was describing planned work, not completed work. |
-| Custom Raft, mSPRT sequential testing, doubly-robust causal estimation, synthetic data generation, NUMA-aware scheduling | Not started | Real, well-specified ideas in the original design blueprint. None require the backend-choice resolution above except scheduling/chaos, so these are legitimate next-phase candidates once the wiring below is finished. |
+| Configuration consensus | Idea | A replicated store for routing weights and experiment settings. Not the serving path. |
+| Backend scheduling | Blocked | Length-aware or NUMA-aware scheduling needs hooks inside the inference backend. Ollama exposes none. |
+| Fault injection | Idea | Worker kill and partition tests are possible against Ollama. Faults inside the backend are not. |
+| Connecting the bandit | Undecided | `bandit.rs` holds a tested LinUCB learner that nothing calls. Routing weights are fixed at 0.25 each. |
+| Health route and graceful shutdown | Not started | Needed before unattended use. |
+
+Empty crates and packages for these ideas were removed on 2026-12-22.
 
 ## Timing investigation for semantic versus round-robin
 
@@ -101,8 +103,7 @@ possible code path. If the arm with
 no plausible mechanism for variance still varies this much, the
 variance is a property of the machine and measurement conditions
 (background load, OS scheduling, this repository's already-documented
-severe inference-latency variance elsewhere, see skills.md and
-benchmarks/README.md), not of SemanticRouter's specific logic.
+severe inference-latency variance elsewhere), not of SemanticRouter's specific logic.
 
 The three diagnostic trace points added during the original
 investigation (HttpSignalsProvider's cache read, SemanticRouter::route()'s
@@ -202,9 +203,8 @@ at this sample size, under this workload (a deliberately mixed,
 partially-repeated prompt stream, see `phase2_prompt_pool.py`'s design
 rationale), and on this hardware, there is no statistically detectable
 end-to-end latency benefit from SemanticRouter's cache-hit-aware
-routing over simple round-robin. This is a real, negative finding
-about the mechanism's practical impact under these specific
-conditions, not a claim that the mechanism is broken (Phase 1 already
+routing over simple round-robin. This describes
+the conditions of this run, not a claim that the mechanism is broken (Phase 1 already
 confirmed SemanticRouter's routing overhead is real but small, and
 `stratum-router`'s own 84 tests confirm the cache-hit index and
 scoring logic work correctly in isolation), and not a claim that a
@@ -214,8 +214,7 @@ result does not rule out" below).
 **Why the noise floor swamped the signal, if a real effect exists at
 all**: this machine's per-request Ollama inference latency variance
 is severe and already independently documented elsewhere in this
-project (2.8s-337s for an identical prompt, see `skills.md` and
-`benchmarks/README.md`). A cache-hit locality benefit, if real, would
+project (2.8s-337s for an identical prompt, as recorded during development). A cache-hit locality benefit, if real, would
 plausibly show up as a modest fraction of total inference time saved
 on repeat-prompt requests specifically, an effect on the order of
 single-digit seconds is entirely plausible as a true value, and is
@@ -232,6 +231,14 @@ report gateway 502 responses. Several dispatch outcomes can produce that
 status. The checkpoint contains no per-arm failure traces. It cannot
 identify the responsible component, establish independent failure rates,
 or show that completed pairs represent all attempts.
+
+**Shared backend (added 2026-12-22).** The launch instructions for the full run
+set both worker URLs to `http://127.0.0.1:11434`, as in the pilot. The checkpoint
+does not record worker URLs, so this is very likely rather than proven. With one
+backend, choosing worker-0 or worker-1 reaches the same process and the same
+cache, so routing could not change latency. Read this result as uninformative
+about cache-aware routing. A rerun needs two separate model servers, prompts with
+long shared beginnings, and worker URLs stored with the results.
 
 **What this result does not rule out**: a real effect at a different
 workload shape (heavier prompt repetition, larger models where
@@ -324,8 +331,7 @@ zero effect would routinely produce.
 
 No, and the reason is structural, not a matter of convenience. The
 documented severity of this machine's latency variance is attributed
-elsewhere in this project, skills dot md and benchmarks README dot md,
-to CPU bound inference contending with an uncontrolled, shared,
+during development to CPU bound inference contending with an uncontrolled, shared,
 multi-process development machine, not to insufficient compute. A GPU
 would shrink raw inference time, but does little on its own to shrink
 variance caused by an uncontrolled environment, unless the replacement

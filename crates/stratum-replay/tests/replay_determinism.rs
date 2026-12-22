@@ -4,9 +4,9 @@
 //! the event log and verifies that every routing decision is reproduced
 //! exactly — same worker selected, same score, same dependency chain.
 //!
-//! This test is the proof that the replay system is correct. Any failure
-//! here means the replay engine cannot be trusted for production debugging,
-//! regardless of how the unit tests perform.
+//! This covers round-robin only. Its state is one counter, so log order is
+//! enough to repeat it. Semantic decisions also depend on oracle signals and
+//! prompt history that the log does not hold.
 //!
 //! # What "deterministic" means here
 //! Given the same event log (same Lamport timestamps, same payloads,

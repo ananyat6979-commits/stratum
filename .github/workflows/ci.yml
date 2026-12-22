@@ -110,17 +110,18 @@ jobs:
           grep -Fx '  partial:  0' <<< "$report"
 
   python:
-    name: Python tests (${{ matrix.service }})
+    name: Python tests (${{ matrix.project }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        service:
-          - cache-oracle
-          - experiment-engine
+        project:
+          - services/cache-oracle
+          - services/experiment-engine
+          - benchmarks/harness
     defaults:
       run:
-        working-directory: services/${{ matrix.service }}
+        working-directory: ${{ matrix.project }}
     steps:
       - uses: actions/checkout@v4
 

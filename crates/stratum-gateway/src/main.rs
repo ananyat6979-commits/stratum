@@ -1,13 +1,7 @@
 //! stratum-gateway binary entrypoint.
 //!
 //! Binds the Axum router built in `ingress.rs` to a TCP listener and
-//! serves it. This is intentionally minimal, no config file parsing,
-//! no graceful shutdown handling, no structured logging yet. Those are
-//! real production requirements (see blueprint Section 3, "Operational
-//! Philosophy": every service needs health checks, readiness probes,
-//! graceful shutdown) but are deliberately deferred until telemetry.rs
-//! and a config story exist, adding them now would be scaffolding
-//! ahead of substance.
+//! serves it. It has no config file, health route or graceful shutdown.
 //!
 //! # Configuration via environment variables
 //!

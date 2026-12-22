@@ -1,15 +1,7 @@
 //! Structured telemetry initialization for stratum-gateway.
 //!
-//! Emits tracing spans to stdout as JSON using tracing-subscriber.
-//! The span field schema follows the stratum.* custom attribute
-//! namespace defined in observability/otel/collector.yml (Phase 0
-//! infrastructure, not yet running locally -- see blueprint Section 3).
-//!
-//! When an OTel collector becomes available (Docker or Oracle Cloud),
-//! replace the stdout subscriber with an OTLP exporter:
-//!   opentelemetry-otlp = "0.x"
-//!   opentelemetry = "0.x"
-//! The span structure produced here is already OTel-compatible.
+//! Writes JSON log events to stdout. Field names start with `stratum.`.
+//! Nothing is exported to a collector.
 
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -42,27 +34,4 @@ pub fn init_telemetry() {
         .with(env_filter)
         .with(fmt_layer)
         .try_init();
-}
-
-/// Canonical field names for the stratum.* OTel attribute namespace.
-///
-/// These constants are the source of truth for field names. Every span
-/// in the gateway must use these constants, not string literals, so that
-/// a rename shows up as a compile error across the entire codebase rather
-/// than a silent drift between span emission and dashboard queries.
-pub mod fields {
-    /// The replay_key for this request. Links the span to the replay
-    /// event log entry for deterministic debugging.
-    pub const REPLAY_KEY: &str = "stratum.replay_key";
-
-    /// SLA class as a string ("realtime", "interactive", "batch").
-    /// Used as a Prometheus label and a Loki stream selector.
-    pub const SLA_CLASS: &str = "stratum.sla_class";
-
-    /// Whether the rate limiter allowed this request (true) or
-    /// rejected it with 429 (false).
-    pub const RATE_LIMIT_ALLOWED: &str = "stratum.rate_limit_allowed";
-
-    /// The ingress node ID that signed this request's replay_key.
-    pub const INGRESS_NODE_ID: &str = "stratum.ingress_node_id";
 }

@@ -8,7 +8,7 @@ full metadata for reproducibility.
 RESULT SCHEMA
 =============
 Every Parquet file produced by this runner includes:
-  - One row per CO-corrected latency measurement
+  - One row per successful request
   - Metadata columns: scenario, run_id, git_sha, timestamp, hardware_info
   - A separate metadata sidecar JSON with the full LoadConfig
 
@@ -49,7 +49,7 @@ import numpy as np
 # Harness modules (same directory)
 sys.path.insert(0, str(Path(__file__).parent))
 from statistics import compute_percentiles, compare_latencies
-from coordinated_omission import LoadConfig, run_load
+from coordinated_omission import LATENCY_METHOD, LoadConfig, run_load
 
 
 def get_git_sha() -> str:
@@ -83,6 +83,7 @@ def build_load_config(scenario: dict) -> LoadConfig:
         warmup_seconds=int(scenario["warmup_seconds"]),
         auth_header=scenario.get("auth_header"),
         expected_status_codes=set(expected_codes) if expected_codes else None,
+        arrival_seed=int(scenario.get("arrival_seed", 0)),
     )
 
 
@@ -109,27 +110,25 @@ def run_scenario(scenario_path: Path, output_dir: Path) -> Path:
     print(f"Run ID:         {run_id}")
     print(f"Host:           {socket.gethostname()}")
     print(f"Platform:       {platform.platform()}")
-    print(f"CO correction:  ENABLED")
+    print(f"Arrival seed:   {config.arrival_seed}")
     print(f"{'='*60}")
     print(f"\nRunning warmup ({config.warmup_seconds}s)...")
 
     result = run_load(config)
 
-    if not result.co_corrected_latencies_ms:
+    if not result.latencies_ms:
         print("ERROR: No successful measurements collected. Is the gateway running?")
         print(f"  Requests sent: {result.n_requests_sent}")
         print(f"  Errors: {result.n_requests_sent - result.n_success}")
         sys.exit(1)
 
-    latencies = result.co_corrected_latencies_ms
+    latencies = result.latencies_ms
     percentiles = compute_percentiles(latencies)
 
     print(f"\nResults ({result.n_requests_sent} requests, "
           f"{result.n_success} successful, "
           f"{result.error_rate:.1%} error rate):")
     print(f"  Actual RPS:     {result.actual_rps:.1f}")
-    print(f"  CO-corrected measurements: {len(latencies)} "
-          f"({len(latencies) - result.n_success} phantom)")
     print(f"\n  Latency (ms) with {int(percentiles['p50'].confidence_level * 100)}% CI:")
     print(f"  {'Metric':<8} {'Estimate':>10} {'CI Lower':>10} {'CI Upper':>10}")
     print(f"  {'-'*42}")
@@ -137,7 +136,7 @@ def run_scenario(scenario_path: Path, output_dir: Path) -> Path:
         print(f"  {name:<8} {ci.estimate:>10.2f} {ci.lower:>10.2f} {ci.upper:>10.2f}")
 
     # Build Parquet table
-    # Each row is one CO-corrected latency measurement
+    # Each row is one successful request
     table = pa.table(
         {
             "latency_ms": pa.array(latencies, type=pa.float64()),
@@ -156,8 +155,8 @@ def run_scenario(scenario_path: Path, output_dir: Path) -> Path:
             "warmup_seconds": pa.array(
                 [config.warmup_seconds] * len(latencies), type=pa.int32()
             ),
-            "co_correction_enabled": pa.array(
-                [True] * len(latencies), type=pa.bool_()
+            "latency_method": pa.array(
+                [LATENCY_METHOD] * len(latencies), type=pa.string()
             ),
         }
     )
@@ -175,6 +174,8 @@ def run_scenario(scenario_path: Path, output_dir: Path) -> Path:
             "arrival_rate_rps": config.arrival_rate_rps,
             "duration_seconds": config.duration_seconds,
             "warmup_seconds": config.warmup_seconds,
+            "arrival_seed": config.arrival_seed,
+            "latency_method": LATENCY_METHOD,
             "auth_header": "REDACTED" if config.auth_header else None,
         },
         "summary": {
@@ -182,7 +183,7 @@ def run_scenario(scenario_path: Path, output_dir: Path) -> Path:
             "n_success": result.n_success,
             "error_rate": result.error_rate,
             "actual_rps": result.actual_rps,
-            "n_co_corrected_measurements": len(latencies),
+            "n_measurements": len(latencies),
             "percentiles_ms": {
                 name: {
                     "estimate": ci.estimate,

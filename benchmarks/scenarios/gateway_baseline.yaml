@@ -17,7 +17,7 @@
 #   - HTTP response serialization (serde_json)
 #
 # What is NOT being measured yet: actual inference latency (no model),
-# routing decision latency (no FAISS index), network to worker (no worker).
+# routing decision latency (round-robin only), network to worker (no worker).
 # Those will be added in Phase 2 benchmarks and compared against this baseline.
 #
 # WORKLOAD

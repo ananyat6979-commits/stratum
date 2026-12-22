@@ -18,16 +18,27 @@ include!(concat!(env!("OUT_DIR"), "/stratum.v1.rs"));
 /// actually uses are modeled — we are not a full OpenAI API surface.
 #[derive(Debug, serde::Deserialize)]
 pub struct OpenAiCompatRequest {
-    #[allow(dead_code)] // retained for future model-based routing; unused today
     pub model: String,
     pub messages: Vec<ChatMessage>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: i32,
+    /// Forwarded to the worker when present. The worker decides otherwise.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub stop: Option<StopSequences>,
+}
+
+/// OpenAI allows one stop string or a list of them.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum StopSequences {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Debug, serde::Deserialize)]
 pub struct ChatMessage {
-    #[allow(dead_code)] // role is not yet used for routing; reserved for Phase 2
     pub role: String,
     pub content: String,
 }
@@ -68,6 +79,72 @@ fn extract_prompt(messages: &[ChatMessage]) -> String {
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Builds the body of an Ollama `/api/generate` call.
+///
+/// System messages travel in `system`, so the worker's chat template keeps
+/// instructions apart from user content. Routing still sees the full prompt.
+pub fn to_worker_payload(parsed: &OpenAiCompatRequest) -> serde_json::Value {
+    let join = |system: bool| {
+        parsed
+            .messages
+            .iter()
+            .filter(|m| (m.role == "system") == system)
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut options = serde_json::json!({ "num_predict": parsed.max_tokens });
+    if let Some(temperature) = parsed.temperature {
+        options["temperature"] = temperature.into();
+    }
+    match &parsed.stop {
+        Some(StopSequences::One(stop)) => options["stop"] = vec![stop.as_str()].into(),
+        Some(StopSequences::Many(stops)) => options["stop"] = stops.clone().into(),
+        None => {}
+    }
+    let mut payload = serde_json::json!({
+        "model": parsed.model,
+        "prompt": join(false),
+        "stream": false,
+        "options": options,
+    });
+    let system = join(true);
+    if !system.is_empty() {
+        payload["system"] = system.into();
+    }
+    payload
+}
+
+/// Builds the OpenAI response fields from a completed Ollama generation.
+pub fn to_openai_completion(
+    replay_key: &str,
+    model: &str,
+    worker_body: &serde_json::Value,
+) -> serde_json::Value {
+    let prompt_tokens = worker_body["prompt_eval_count"].as_u64();
+    let completion_tokens = worker_body["eval_count"].as_u64();
+    // A worker that reports no counts gives null usage, never a made-up zero.
+    let usage = match (prompt_tokens, completion_tokens) {
+        (Some(prompt), Some(completion)) => serde_json::json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        }),
+        _ => serde_json::Value::Null,
+    };
+    serde_json::json!({
+        "id": replay_key,
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": worker_body["response"] },
+            "finish_reason": worker_body["done_reason"].as_str().unwrap_or("stop"),
+        }],
+        "usage": usage,
+    })
 }
 
 /// Transcodes an OpenAI-compatible request into STRATUM's internal
@@ -122,7 +199,58 @@ mod tests {
                 content: "hello world".to_string(),
             }],
             max_tokens: 256,
+            temperature: None,
+            stop: None,
         }
+    }
+
+    #[test]
+    fn worker_payload_keeps_system_text_and_sampling_options() {
+        let parsed: OpenAiCompatRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [
+                { "role": "system", "content": "rules" },
+                { "role": "user", "content": "question" },
+            ],
+            "max_tokens": 9,
+            "temperature": 0.0,
+            "stop": "END",
+        }))
+        .unwrap();
+        assert_eq!(
+            to_worker_payload(&parsed),
+            serde_json::json!({
+                "model": "m",
+                "system": "rules",
+                "prompt": "question",
+                "stream": false,
+                "options": { "num_predict": 9, "temperature": 0.0, "stop": ["END"] },
+            })
+        );
+    }
+
+    #[test]
+    fn worker_payload_omits_what_the_client_did_not_send() {
+        let payload = to_worker_payload(&sample_request());
+        assert_eq!(
+            payload["options"],
+            serde_json::json!({ "num_predict": 256 })
+        );
+        assert!(payload.get("system").is_none());
+    }
+
+    #[test]
+    fn completion_reports_usage_only_when_the_worker_does() {
+        let counted = serde_json::json!({
+            "response": "hi", "done_reason": "length", "prompt_eval_count": 3, "eval_count": 2,
+        });
+        let reply = to_openai_completion("key", "m", &counted);
+        assert_eq!(reply["choices"][0]["message"]["content"], "hi");
+        assert_eq!(reply["choices"][0]["finish_reason"], "length");
+        assert_eq!(reply["usage"]["total_tokens"], 5);
+
+        let uncounted = to_openai_completion("key", "m", &serde_json::json!({ "response": "hi" }));
+        assert!(uncounted["usage"].is_null());
     }
 
     #[test]
@@ -147,6 +275,8 @@ mod tests {
                 },
             ],
             max_tokens: 256,
+            temperature: None,
+            stop: None,
         };
         let result = to_inference_request(b"raw body", &req, None, 1000, "node-0");
         assert_eq!(result.prompt, "be helpful\nhello");

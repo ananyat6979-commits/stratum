@@ -1,6 +1,6 @@
 # ADR-008: IndexFlatL2 Now, IndexIVFPQ Later- Explicit Upgrade Trigger
 
-**Status**: Accepted
+**Status**: Superseded by [ADR-013](ADR-013-prefix-block-matching.md)
 **Date**: 2026-07-04
 **Deciders**: Project owner
 

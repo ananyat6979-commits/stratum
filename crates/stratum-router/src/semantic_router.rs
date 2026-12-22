@@ -177,7 +177,7 @@ impl<P: WorkerSignalsProvider> SemanticRouter<P> {
         let indices = self.cache_hit_indices.read().unwrap();
         indices
             .get(worker_id)
-            .map(|idx| idx.query(prompt) as f64)
+            .map(|idx| idx.query(prompt))
             .unwrap_or(0.0)
     }
 
@@ -413,6 +413,10 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
 mod tests {
     use super::*;
     use crate::worker_registry::WorkerRegistry;
+
+    /// Longer than one prefix block, so a repeat counts as a cache hit.
+    const LONG_PROMPT: &str = "You are a careful geography tutor. Answer in one short \
+                               sentence. What is the capital of France?";
 
     fn test_workers(n: u32) -> Vec<WorkerSpec> {
         (0..n)
@@ -650,12 +654,13 @@ mod tests {
             router.record_routing_outcome(&id, prompt);
             id
         };
-        let first = route("What is the capital of France?");
-        let second = route("Summarize why the sky appears blue.");
+        let other = "Summarize why the sky appears blue. ".repeat(4);
+        let first = route(LONG_PROMPT);
+        let second = route(&other);
         assert_ne!(first, second);
         for _ in 0..3 {
-            assert_eq!(route("What is the capital of France?"), first);
-            assert_eq!(route("Summarize why the sky appears blue."), second);
+            assert_eq!(route(LONG_PROMPT), first);
+            assert_eq!(route(&other), second);
         }
     }
 
@@ -706,16 +711,14 @@ mod tests {
         );
         let workers = test_workers(2);
 
-        // Record that "worker-1" recently handled a very similar prompt
-        router.record_routing_outcome("worker-1", "What is the capital of France?");
+        // Record that "worker-1" recently completed the same prompt
+        router.record_routing_outcome("worker-1", LONG_PROMPT);
         // (the trait-object path is covered separately, see
         // record_outcome_through_trait_object_reaches_cache_hit_index below)
 
-        // A near-identical prompt should now favor worker-1 via cache_hit_prob,
-        // even though the HTTP-sourced signals are identical (neutral) for both
-        let decision = router
-            .route("key", "What is the capital of France?", &workers)
-            .unwrap();
+        // The repeat should now favor worker-1 via cache_hit_prob, even though
+        // the HTTP-sourced signals are identical (neutral) for both
+        let decision = router.route("key", LONG_PROMPT, &workers).unwrap();
 
         assert_eq!(
             decision.worker.worker_id, "worker-1",
@@ -745,11 +748,9 @@ mod tests {
         let workers = test_workers(2);
 
         let strategy: &dyn RouterStrategy = &router;
-        strategy.record_outcome("worker-1", "What is the capital of France?");
+        strategy.record_outcome("worker-1", LONG_PROMPT);
 
-        let decision = strategy
-            .route("key", "What is the capital of France?", &workers)
-            .unwrap();
+        let decision = strategy.route("key", LONG_PROMPT, &workers).unwrap();
 
         assert_eq!(
             decision.worker.worker_id, "worker-1",

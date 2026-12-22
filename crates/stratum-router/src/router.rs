@@ -141,12 +141,11 @@ impl From<EventLogError> for RouterError {
 ///   request hot path.
 /// - `route()` must be cancel-safe: if the future is dropped after
 ///   `route()` returns, no partial state should be left inconsistent.
-///   (Round-robin: trivially cancel-safe. Semantic router: must ensure
-///   FAISS queries and bandit updates are atomic with respect to routing.)
+///   (Both strategies only read shared state and advance a counter.)
 ///
 /// # Implementors
 /// - `RoundRobinRouter`: baseline, no oracle signals
-/// - `SemanticRouter` (Phase 3): FAISS cache-hit prediction + LinUCB
+/// - `SemanticRouter`: prefix reuse, cache pressure and in-flight load
 pub trait RouterStrategy: Send + Sync + 'static {
     /// Select a worker for the given replay_key.
     ///

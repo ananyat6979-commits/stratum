@@ -17,9 +17,9 @@
 //! # Signal Definitions
 //!
 //! `cache_hit_probability`: estimated probability that routing this
-//! request to this worker will result in a KV cache hit. Computed by
-//! the cache oracle (Phase 3: FAISS IVF-PQ ANN search over request
-//! embeddings). Range: [0.0, 1.0].
+//! request to this worker will reuse its KV cache. Computed in this crate
+//! as the fraction of the prompt that matches a prefix the worker recently
+//! completed, see `cache_hit_index.rs`. Range: [0.0, 1.0].
 //!
 //! `predicted_latency_ms`: predicted end-to-end latency for this request
 //! on this worker, in milliseconds. Normalized to [0.0, 1.0] by dividing
@@ -39,7 +39,7 @@ use crate::router::WorkerSpec;
 #[derive(Debug, Clone, Copy)]
 pub struct RoutingSignals {
     /// Estimated KV cache hit probability for this request on this worker.
-    /// Computed by the cache oracle. 0.0 before the oracle is warmed up.
+    /// 0.0 when no recorded prefix matches.
     pub cache_hit_prob: f64,
 
     /// Predicted latency for this request on this worker, in milliseconds.

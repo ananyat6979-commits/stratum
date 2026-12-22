@@ -21,5 +21,8 @@ services:
     image: python:3.13-alpine
     entrypoint: ["true"]
     command: []
+  gateway:
+    environment:
+      STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-16}
   worker-0: *stand-in
   worker-1: *stand-in

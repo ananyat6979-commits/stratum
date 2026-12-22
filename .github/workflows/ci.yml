@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, tmp-ci-bench]
   pull_request:
     branches: [main]
 

@@ -37,6 +37,9 @@
 //! DatabaseAlreadyOpen error once already, in stratum-gateway's own
 //! test suite, before tests were given per-call unique paths.
 //!
+//! `OTEL_EXPORTER_OTLP_ENDPOINT` (unset by default): where to send traces, for
+//! example `http://127.0.0.1:4318`. `GET /metrics` serves Prometheus metrics.
+//!
 //! `STRATUM_NODE_ID` (default `gateway-node-0`): recorded in every event this
 //! gateway logs. Give each instance its own so their logs can be told apart.
 //!
@@ -83,7 +86,7 @@ fn env_count(key: &str, default: usize) -> usize {
 
 #[tokio::main]
 async fn main() {
-    init_telemetry();
+    let trace_exporter = init_telemetry();
 
     let strategy = env_or("STRATUM_ROUTING_STRATEGY", "semantic");
     let port = env_or("STRATUM_GATEWAY_PORT", "8080");
@@ -147,6 +150,12 @@ async fn main() {
         .with_graceful_shutdown(termination())
         .await
         .expect("server error");
+    if let Some(exporter) = trace_exporter {
+        // Spans still in memory are lost if the collector is gone. Only say so.
+        if let Err(e) = exporter.shutdown() {
+            eprintln!("could not flush traces: {e}");
+        }
+    }
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM, which is how containers are stopped.

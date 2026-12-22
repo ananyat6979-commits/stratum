@@ -85,6 +85,11 @@ impl WorkerEntry {
         }
     }
 
+    /// Dispatches to this worker that have not finished.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
     /// Record a successful routing outcome. Resets failure counter and
     /// unconditionally refreshes last_health_update. Transitions
     /// Degraded → Healthy after a success.

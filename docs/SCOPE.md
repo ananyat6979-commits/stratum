@@ -20,50 +20,38 @@ removal list and reasoning.
 
 | Component | What it actually does | Evidence |
 |---|---|---|
-| `stratum-gateway` | Full HTTP/2 ingress: request signing, SLA classification, rate limiting, transcoding, real dispatch to a worker over HTTP. `SemanticRouter` is the default routing strategy, backed by a live `WorkerRegistry` with health tracking wired into the real dispatch path. `AppState::new` (RoundRobinRouter, no registry) still exists unchanged for callers that don't need it. | 37 tests (34 + 3 new, including a full request-by-request trace of Healthy -> Degraded -> Unavailable -> routing-fails-closed through the real HTTP path), 2 doctests, manually verified live against a running Ollama instance (real 200 responses, real model output round-tripped). Full local `cargo test` run confirmed 37/37 passing. |
-| `stratum-router` | `RoundRobinRouter` and `SemanticRouter`, both wired into the gateway | 84 tests (82 + 2 new proving `RouterStrategy::record_outcome`'s trait-object wiring specifically) |
-| `stratum-replay`- event log | Append-only, redb-backed event log with Lamport logical clock | 18 tests |
-| `stratum-replay`- "replay" test | Proves a **stateless router re-derives the same routing decision** when re-invoked with the same recorded inputs (`replay_key`, prompt, worker set) | `tests/replay_determinism.rs` |
+| `stratum-gateway` | Loopback HTTP gateway with service classes, rate limiting, generation limits and worker health feedback. | [Ingress tests](../crates/stratum-gateway/src/ingress.rs) cover rejected requests, failed dispatch, malformed success bodies and recovery. |
+| `stratum-router` | Round-robin and semantic strategies, stable registry order and per-worker signals. | [Router tests](../crates/stratum-router/src) and [the cross-language fixture](../ARCHITECTURE.md#reproduce-snapshot-coverage-locally). |
+| `stratum-replay` event log | Ordered redb records, clock recovery on reopen, range queries and streamed export. | [Storage tests](../crates/stratum-replay/src/event_log.rs) |
+| `stratum-replay` replay test | Matches the round-robin sequence given the same initial counter, ordered workers and call order. | [Replay tests](../crates/stratum-replay/tests/replay_determinism.rs) |
 | `cache-oracle` | Real FastAPI service: KV-pressure prediction (Holt-Winters), FAISS-backed cache-hit indexing, worker registration API | 41 tests, verified by live execution, `faiss-cpu` confirmed building cleanly |
 
 | `experiment-engine`: mSPRT core | `MSPRTConfig`/`MSPRTState`, the closed-form mixture-prior sequential test (Johari/Pekelis/Walsh 2015, Robbins 1970). O(1) per-observation update. Type-I error control (Ville's inequality) empirically confirmed via Monte Carlo, not just formula-verified: three alpha levels plus one alternate tau, each checked against both the proven Ville ceiling (hard, non-negotiable) and a directly measured asymptotic rate (soft, informational). All three alpha levels' expected rates are now directly measured, not assumed: alpha=0.05 -> 0.036, alpha=0.10 -> 0.0696, alpha=0.01 -> 0.009. All three initially shipped as unverified placeholders equal to alpha itself; two were wrong on first honest measurement and caught by the test itself, not assumed correct. The tau=4.0 case still checks only the hard Ville ceiling, no direct rate measurement exists for that configuration. | 25 tests, ~16 minutes full run (5000-simulation Monte Carlo per configuration, this is real computational cost, not a fast unit-test suite, run deliberately, not on every casual change) |
 | `experiment-engine`: AIPW estimator | `estimate_ate()`, augmented inverse propensity weighting for the average treatment effect (Robins/Rotnitzky/Zhao 1994). The actual "doubly robust" claim, unbiased when either the propensity model or the outcome model is misspecified, not just when both are correct, empirically confirmed via Monte Carlo across both misspecification scenarios independently, plus a bias-detection sanity check confirming the test suite has real power to catch a violation. Both misspecification scenarios passed on the first honest measurement, no tolerance adjustment needed. | 13 tests (9 in test_estimator.py: 3 validation, 3 formula, 3 standard-error, all written in the same original commit, none pre-existing; 4 Monte Carlo double-robustness tests). Combined experiment-engine suite: 55 tests total (25 mSPRT + 17 Experiment + 13 estimator), independently re-collected and confirmed via `pytest --collect-only` against a fresh checkout, not carried forward from an earlier miscount. |
-| `causal-observer` (Go) | Path A of a two-part plan (see the RFC-001 gap note below): reads a real STRATUM event log via `dump_events` (a Rust CLI shelling out to the existing, tested `AppendOnlyEventLog::open_existing`/`load_all`) and a hand-written Go bincode decoder (no third-party library, verified field-by-field against the real `ReplayEvent` and `RoutingDecisionPayload` Rust structs), reporting real routing-decision counts by worker and by strategy. Verified against real, hard-won Phase 2 data: `gw_sem_phase2full.redb` (3948 events, worker-0=1435/worker-1=2513, a real, visible 2:1 skew from SemanticRouter's cache-hit-aware selection) and `gw_rr_phase2full.redb` (4105 events, worker-0=2055/worker-1=2050, the near-even split expected of pure round-robin). Zero decode failures across 8053 total real events. | 6 Go unit tests (bincode decoder, checked against hand-built bytes independent of the decoder's own logic) + 3 new Rust tests (`open_existing`'s refusal/success paths). A real Windows-only bug was found and fixed while verifying this against real data: `dump_events` failed when run standalone (not piped) due to Windows console UTF-8 enforcement on binary output; the actual causal-observer use case (piped via Go's `os/exec`) was never affected. |
+| `causal-observer` (Go) | Counts events, workers, strategies and optional oracle snapshots from a Rust export. | [Stream tests](../services/causal-observer/cmd/observer/main_test.go) and [wire tests](../services/causal-observer/internal/eventlog). |
 
-## A precise correction: what "replay" means here
+## What replay establishes
 
-Earlier planning language (and one prior engineering-journal draft)
-described a replay engine that reconstructs a *historical* routing
-decision from a *recorded oracle-state snapshot*, substituting a mock
-model for non-deterministic outputs, without touching a live oracle.
-**That component does not exist.** The three files that would have
-contained it (`replayer.rs`, `mock_model.rs`, `dependency_graph.rs`)
-were empty and have been removed.
+Round-robin maintains a counter. A fresh router reproduces worker choices when
+the initial counter, worker order and request sequence match. Concurrent
+requests can reach the log in a different order from their routing calls.
+An arbitrary slice of a live log cannot establish that initial state.
 
-What exists instead, and is real: an event log that durably records
-routing decisions, and a test proving that `RoundRobinRouter`, which
-is a pure function of its inputs, produces the same output when
-re-invoked with the same inputs read back from that log. This is a
-smaller, easier claim than historical-state reconstruction, and it's
-worth being exact about the difference, because the harder version is
-one of this project's most-cited pieces of intended signal. If it's
-ever built, it belongs in these same three files, for real.
+The current routing payload records the replay key, selected worker, score,
+strategy and reason. A scored decision also records five optional fields for
+the selected worker. The [observer fixture](../ARCHITECTURE.md#reproduce-snapshot-coverage-locally)
+checks a scored path and a cold fallback. A complete snapshot describes
+field presence. It does not establish the freshness of every signal.
 
+[RFC-001](rfc/RFC-001-causal-observability.md) also describes the other
+candidates, weights and lifecycle events needed to reconstruct historical
+decisions. Those inputs are absent. The live gateway supplies a placeholder
+parent ID. The fixture creates its own ingress records.
 
-**A related gap, found while building `causal-observer`**: RFC-001
-(`docs/rfc/RFC-001-causal-observability.md`) describes a
-`CausalDecisionEvent` proto with a full `OracleStateSnapshot`, bandit
-weights, and complete request-lifecycle events. What actually exists
-and is actually written to the event log is `stratum-router`'s much
-smaller `RoutingDecisionPayload` (`replay_key`, `selected_worker_id`,
-`routing_score`, `strategy_name`, `reason`): real, and confirmed
-working end-to-end against 8053 real production events (see
-`causal-observer`'s row above), but a smaller claim than RFC-001's
-original design. Extending `RoutingDecisionPayload` with a real oracle
-state snapshot, closing more of this gap, is a legitimate next piece
-of work, not done here, and `causal-observer` was built to keep
-working unchanged once it lands, since it decodes payload fields it
-recognizes and skips anything it doesn't.
+The earlier benchmark used a shorter payload layout. Its reported 3,948
+semantic and 4,105 round-robin events belong to that historical run.
+The current decoder expects the five option tags and can classify legacy
+payloads as undecodable. Preserve the original reader alongside old logs.
 
 ## Deferred, not started
 
@@ -75,7 +63,7 @@ recognizes and skips anything it doesn't.
 | `eval-fabric`, `reliability-model`, `synthgen` (Python) | `pyproject.toml` only, zero implementation files | Not started. No `cusum.py`, `survival.py` exist. Any prior document citing these paths at a specific proficiency level was describing planned work, not completed work. |
 | Custom Raft, mSPRT sequential testing, doubly-robust causal estimation, synthetic data generation, NUMA-aware scheduling | Not started | Real, well-specified ideas in the original design blueprint. None require the backend-choice resolution above except scheduling/chaos, so these are legitimate next-phase candidates once the wiring below is finished. |
 
-## Resolved: semantic_vs_round_robin's latency spread is machine variance, not a code-path effect
+## Timing investigation for semantic versus round-robin
 
 The prior version of this section, written after 6 runs, described
 this as two discrete latency clusters and closed the investigation
@@ -237,18 +225,12 @@ never likely to be distinguishable from CPU-contention noise at this
 sample size, on this hardware, without either a much longer run or a
 quieter measurement environment.
 
-**Operational finding, distinct from the routing-quality question**:
-of 4088 total real request-pairs attempted, 2088 (~51%) were skipped
-due to non-200 dispatch failures, every single one a `502` from
-Ollama itself, never a timeout (`PER_REQUEST_TIMEOUT_SECONDS=180` was
-never the binding constraint). This is a real, separate, and
-significant finding about running a single local Ollama instance
-under sustained, continuous, paired request load over many days: at
-this scale, Ollama itself failed to serve roughly half of all attempted
-requests, independent of which routing strategy sent them. This is
-worth treating as a legitimate production-readiness finding about
-running Ollama as a long-lived service, not a benchmark artifact to
-explain away.
+**Skipped pairs.** The [checkpoint](../benchmarks/harness/phase2_full_run.json)
+records 2,088 skipped pairs out of 4,088 attempts (51.1%). Historical notes
+report gateway 502 responses. Several dispatch outcomes can produce that
+status. The checkpoint contains no per-arm failure traces. It cannot
+identify the responsible component, establish independent failure rates,
+or show that completed pairs represent all attempts.
 
 **What this result does not rule out**: a real effect at a different
 workload shape (heavier prompt repetition, larger models where
@@ -294,7 +276,11 @@ recorded in ADR-010 through ADR-012. None of the four are in the
 statistical core, `msprt.py`, or in `phase2_runner.py`'s own pairing
 and interleaving logic, which were checked separately, below.
 
-### Was the paired design actually paired
+### Pairing and generation limits
+
+The historical gateway parsed the token limit but omitted it from worker
+dispatch. Equal request bodies establish matching requested limits only.
+Current runs forward the limit and should be analyzed separately.
 
 Confirmed directly against `phase2_runner.py`. Both arms of every pair
 are built from a single shared request body, same model, phi3 colon

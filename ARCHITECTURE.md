@@ -35,7 +35,8 @@ flowchart LR
 
 - The gateway listens on loopback. An OpenAI-style request becomes a flat prompt. Message roles are not preserved. The gateway sends a non-streaming generation request and returns a Stratum envelope.
 - A positive token limit is forwarded as `options.num_predict`. The default is 256. A completed response needs a string `response`, boolean `done` set to true and no worker error. An invalid completion returns 502 without learning a successful prompt outcome.
-- Three consecutive failures degrade a worker. A subsequent success clears that state. Ten failures make it unavailable and remove it from dispatch. There is no automatic probe to restore an excluded worker in the gateway binary.
+- Three consecutive failures degrade a worker. A subsequent success clears that state. Ten failures make it unavailable and remove it from dispatch. The gateway probes excluded workers every five seconds and readmits one as degraded when it answers. Client errors such as an unknown model do not count as failures.
+- The router scores in-flight requests as load and rotates between equal workers. Each service class has its own admission budget, and an exhausted class receives 429.
 - The routing event is committed before dispatch. It records a choice, including choices followed by a failed generation. It cannot prove a completed inference. The gateway currently supplies zero for the ingress dependency.
 - The exporter reads a single ordered redb snapshot. The observer aggregates into worker and strategy maps while reading. Only accept a complete report after both the decoder and exporter succeed. See the [engineering review](docs/ENGINEERING_REVIEW.md) for measurements and open risks.
 

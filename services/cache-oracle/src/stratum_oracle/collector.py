@@ -7,7 +7,8 @@ Feeds the extracted values into KvPressurePredictor instances.
 METRIC DISCOVERY
 ================
 vLLM exposes:
-  vllm:gpu_cache_usage_perc: fraction of KV cache blocks in use
+  vllm:kv_cache_usage_perc: fraction of KV cache blocks in use
+  vllm:gpu_cache_usage_perc: the same value under its older name
   vllm:num_preemptions_total: cumulative preemptions (eviction indicator)
 
 Ollama (our Phase 2/3 backend) does not expose KV cache metrics natively.
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -38,7 +40,11 @@ logger = logging.getLogger(__name__)
 
 SCRAPE_INTERVAL_S = 15
 SCRAPE_TIMEOUT_S = 5.0
-METRIC_NAME_VLLM = "vllm:gpu_cache_usage_perc"
+METRIC_NAMES_VLLM = ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")
+
+# Pressure reported while a worker cannot be measured. 0.0 would make a broken
+# worker look like the best choice.
+PRESSURE_ON_SCRAPE_FAILURE = 1.0
 
 
 
@@ -148,81 +154,35 @@ class MetricsCollector:
         address: str,
         backend_type: str,
     ) -> None:
-        # Conservative fallback value used when a scrape genuinely
-        # fails (connection refused, timeout, malformed response).
-        # This must be high, not 0.0: 0.0 reads as "empty, healthy
-        # cache" to KvPressurePredictor and the router, which is the
-        # opposite of what an unreachable worker should signal.
-        HIGH_PRESSURE_ON_SCRAPE_FAILURE = 1.0
-
         try:
             utilization = await self._fetch_utilization(client, address, backend_type)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, AttributeError) as e:
+            # Network failure, bad status, or a body in an unexpected shape.
+            logger.warning("Scrape failed for %s at %s: %s", worker_id, address, e)
+            utilization = None
 
-            if utilization is None:
-                # The scrape failed. This is the fix for the real bug:
-                # previously, a failure inside _fetch_ollama_utilization
-                # was silently converted to a clean-looking 0.0 before
-                # it ever reached this function, so this method's own
-                # except block below (with the "record as high
-                # pressure" comment) never actually ran for that
-                # failure mode. Handling None explicitly here closes
-                # that gap without relying on an exception to propagate.
-                logger.warning(
-                    "Worker %s: scrape returned no data, recording as "
-                    "high pressure (%.1f) instead of a clean reading",
-                    worker_id, HIGH_PRESSURE_ON_SCRAPE_FAILURE,
-                )
-                predictor = self._predictors[worker_id]
-                predictor.update(HIGH_PRESSURE_ON_SCRAPE_FAILURE)
-                predicted = predictor.predict()
-                self._metrics[worker_id] = WorkerMetrics(
-                    worker_id=worker_id,
-                    address=address,
-                    kv_utilization=HIGH_PRESSURE_ON_SCRAPE_FAILURE,
-                    predicted_utilization=predicted,
-                    last_scrape_time=time.time(),
-                    scrape_success=False,
-                    backend_type=backend_type,
-                )
-                return
+        # The worker may have been deregistered or replaced during the request.
+        predictor = self._predictors.get(worker_id)
+        if predictor is None or self._worker_addresses.get(worker_id) != (address, backend_type):
+            return
 
-            predictor = self._predictors[worker_id]
+        if utilization is None:
+            # A failure is not a measurement. Feeding it to the predictor would
+            # count toward warm-up and distort the level after recovery.
+            measured = predicted = PRESSURE_ON_SCRAPE_FAILURE
+        else:
             predictor.update(utilization)
-            predicted = predictor.predict()
+            measured, predicted = utilization, predictor.predict()
 
-            self._metrics[worker_id] = WorkerMetrics(
-                worker_id=worker_id,
-                address=address,
-                kv_utilization=utilization,
-                predicted_utilization=predicted,
-                last_scrape_time=time.time(),
-                scrape_success=True,
-                backend_type=backend_type,
-            )
-
-            logger.debug(
-                "Worker %s: utilization=%.3f predicted=%.3f",
-                worker_id, utilization, predicted,
-            )
-
-        except Exception as e:
-            # Genuinely unexpected failures not already converted to
-            # None by the fetch layer (e.g. a bug in the predictor
-            # itself) still land here, with the same conservative
-            # fallback: keep the last known-good utilization, mark
-            # scrape_success=False.
-            logger.warning("Failed to scrape worker %s: %s", worker_id, e)
-            if worker_id in self._metrics:
-                existing = self._metrics[worker_id]
-                self._metrics[worker_id] = WorkerMetrics(
-                    worker_id=existing.worker_id,
-                    address=existing.address,
-                    kv_utilization=existing.kv_utilization,
-                    predicted_utilization=existing.predicted_utilization,
-                    last_scrape_time=time.time(),
-                    scrape_success=False,
-                    backend_type=existing.backend_type,
-                )
+        self._metrics[worker_id] = WorkerMetrics(
+            worker_id=worker_id,
+            address=address,
+            kv_utilization=measured,
+            predicted_utilization=predicted,
+            last_scrape_time=time.time(),
+            scrape_success=utilization is not None,
+            backend_type=backend_type,
+        )
 
     async def _fetch_utilization(
         self,
@@ -231,10 +191,8 @@ class MetricsCollector:
         backend_type: str,
     ) -> Optional[float]:
         """
-        Returns None when the underlying scrape failed. The caller,
-        _scrape_worker, must treat None as a failed scrape and record
-        conservative high pressure, never substitute it with a clean
-        successful reading.
+        Return the measured utilization, or None if the worker answered
+        without a usable value. Request errors propagate to _scrape_worker.
         """
         if backend_type == "vllm":
             return await self._fetch_vllm_utilization(client, address)
@@ -245,24 +203,30 @@ class MetricsCollector:
         self,
         client: httpx.AsyncClient,
         address: str,
-    ) -> float:
-        """Parse vLLM's Prometheus /metrics endpoint."""
+    ) -> Optional[float]:
+        """
+        Parse vLLM's Prometheus /metrics endpoint.
+
+        One server can report several engines. The fullest one is returned.
+        """
         response = await client.get(f"{address}/metrics")
         response.raise_for_status()
 
-        for line in response.text.splitlines():
-            if line.startswith(METRIC_NAME_VLLM) and not line.startswith("#"):
-                value_str = line.split()[-1]
-                return float(value_str)
-
-        # Metric not found: return 0 (no cache data yet)
-        return 0.0
+        readings = [
+            float(line.split()[-1])
+            for line in response.text.splitlines()
+            if line.partition("{")[0].split(" ")[0] in METRIC_NAMES_VLLM
+        ]
+        if not readings or not all(math.isfinite(r) for r in readings):
+            logger.warning("No usable KV cache metric at %s", address)
+            return None
+        return max(readings)
 
     async def _fetch_ollama_utilization(
         self,
         client: httpx.AsyncClient,
         address: str,
-    ) -> Optional[float]:
+    ) -> float:
         """
         Estimate KV utilization from Ollama's /api/ps endpoint.
 
@@ -272,29 +236,17 @@ class MetricsCollector:
 
         Returns 0.0 only when Ollama responded successfully and reports
         zero loaded models. This is a real, legitimate zero: the worker
-        is idle, not broken.
-
-        Returns None when the scrape itself failed: connection refused,
-        timeout, non-2xx status, or a malformed response. None is not
-        a utilization value and must never be substituted with 0.0 by
-        the caller. A 0.0 here is indistinguishable, downstream, from
-        "this worker is empty and perfectly healthy", exactly the
-        wrong signal for a worker that is actually unreachable.
+        is idle, not broken. Any failure raises.
         """
-        try:
-            response = await client.get(f"{address}/api/ps")
-            response.raise_for_status()
-            data = response.json()
-            models = data.get("models", [])
-            if not models:
-                return 0.0
-            # Sum size_vram across every currently loaded model, not
-            # just one. Multiple models can be resident in Ollama at
-            # once, and pressure should reflect total VRAM committed,
-            # not an arbitrary single model's share of it.
-            max_vram_bytes = 8 * 1024 * 1024 * 1024
-            total_vram = sum(m.get("size_vram", 0) for m in models)
-            return min(1.0, total_vram / max_vram_bytes)
-        except Exception as e:
-            logger.warning("Ollama scrape failed for %s: %s", address, e)
-            return None
+        response = await client.get(f"{address}/api/ps")
+        response.raise_for_status()
+        models = response.json().get("models", [])
+        if not models:
+            return 0.0
+        # Sum size_vram across every currently loaded model, not
+        # just one. Multiple models can be resident in Ollama at
+        # once, and pressure should reflect total VRAM committed,
+        # not an arbitrary single model's share of it.
+        max_vram_bytes = 8 * 1024 * 1024 * 1024
+        total_vram = sum(m.get("size_vram", 0) for m in models)
+        return min(1.0, total_vram / max_vram_bytes)

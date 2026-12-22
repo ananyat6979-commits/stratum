@@ -175,7 +175,9 @@ class KvPressurePredictor:
         if self._state.n_observations < 2:
             return float(self._state.level)
 
-        effective_horizon_ms = (horizon_ms or self.horizon_ms) + self.metric_lag_ms
+        if horizon_ms is None:
+            horizon_ms = self.horizon_ms
+        effective_horizon_ms = horizon_ms + self.metric_lag_ms
         # Convert ms horizon to "steps" assuming 1 observation per scrape interval
         # For Prometheus scrape interval of 15s: 1 step = 15000ms
         # For this predictor, we work in fractional steps

@@ -182,6 +182,19 @@ impl WorkerRegistry {
             .collect()
     }
 
+    /// Return the routable workers with fewer than `max_in_flight` unfinished
+    /// dispatches, in worker ID order.
+    pub fn workers_with_capacity(&self, max_in_flight: usize) -> Vec<WorkerSpec> {
+        let workers = self.workers.read().unwrap();
+        workers
+            .values()
+            .filter(|e| {
+                e.health.is_routable() && e.in_flight.load(Ordering::Relaxed) < max_in_flight
+            })
+            .map(|e| e.spec.clone())
+            .collect()
+    }
+
     /// Count a dispatch to this worker until the returned guard is dropped.
     pub fn track_dispatch(&self, worker_id: &str) -> Option<InFlightGuard> {
         let workers = self.workers.read().unwrap();

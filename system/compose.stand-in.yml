@@ -24,5 +24,9 @@ services:
   gateway:
     environment:
       STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-16}
+  api:
+    environment:
+      DOCMIND_QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-30}
+      DOCMIND_MAX_ACTIVE_QUERIES: ${ACTIVE_QUERIES:-16}
   worker-0: *stand-in
   worker-1: *stand-in

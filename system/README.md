@@ -71,9 +71,12 @@ The same measurement runs on GitHub's machines from the [System workflow](../.gi
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MODEL` | `qwen2.5:0.5b` | Any Ollama model |
-| `WORKER_SLOTS` | 2, or 4 with stand-ins | Answers a worker produces at once |
-| `WORKER_QUEUE` | 8, or 16 with stand-ins | Unfinished calls allowed per worker before the gateway refuses |
-| `QUERY_TIMEOUT_SECONDS` | 30 | Longest a question may take |
+| `WORKER_SLOTS` | 1, or 4 with stand-ins | Answers a worker produces at once |
+| `WORKER_QUEUE` | 3, or 16 with stand-ins | Unfinished calls allowed per worker before the gateway refuses |
+| `ACTIVE_QUERIES` | 4, or 16 with stand-ins | Questions each of DocMind's two server processes works on before it refuses |
+| `WORKER_THREADS` | 2 | Threads per model server. More than its cores makes it nearly stop |
+| `WORKER_0_CPUS`, `WORKER_1_CPUS` | `0,1` and `2,3` | Cores of each model server |
+| `QUERY_TIMEOUT_SECONDS` | 110, or 30 with stand-ins | Longest a question may take |
 | `DOCMIND_SOURCE` | a fixed DocMind commit | Path or address to build DocMind from |
 
 ## Limits

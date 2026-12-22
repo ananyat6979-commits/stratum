@@ -10,7 +10,7 @@ name: stratum-docmind
 x-docmind: &docmind
   image: ${DOCMIND_IMAGE:-docmind:system}
   build:
-    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#4ca003494ec90cc41cabd8f353dce52407b89d3c}
+    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#5108f65fc7222db3fd8add85ac88dd3259463ad5}
 
 x-worker: &worker
   image: ollama/ollama:0.40.25
@@ -18,8 +18,9 @@ x-worker: &worker
     OLLAMA_MODELS: /models
     # A question plus five passages does not fit the 4096 token default safely.
     OLLAMA_CONTEXT_LENGTH: 8192
-    OLLAMA_NUM_PARALLEL: ${WORKER_SLOTS:-2}
+    OLLAMA_NUM_PARALLEL: ${WORKER_SLOTS:-1}
     OLLAMA_KEEP_ALIVE: "-1"
+    LLAMA_ARG_THREADS: ${WORKER_THREADS:-2}
   volumes: [models:/models]
   restart: unless-stopped
   depends_on:
@@ -43,12 +44,16 @@ services:
         ollama serve & until ollama list > /dev/null 2>&1; do sleep 1; done
         ollama show "$$MODEL" > /dev/null 2>&1 || ollama pull "$$MODEL"
 
+  # Each model server gets two cores of its own, as if on two machines. When both
+  # may use every core, their threads wait for each other and nearly stop.
   worker-0:
     <<: *worker
+    cpuset: ${WORKER_0_CPUS:-0,1}
     ports: ["127.0.0.1:9000:11434"]
 
   worker-1:
     <<: *worker
+    cpuset: ${WORKER_1_CPUS:-2,3}
     ports: ["127.0.0.1:9001:11434"]
 
   gateway:
@@ -60,8 +65,9 @@ services:
       STRATUM_BIND_ADDRESS: 0.0.0.0
       STRATUM_WORKER_0_URL: http://worker-0:11434
       STRATUM_WORKER_1_URL: http://worker-1:11434
-      # Four times a worker's slots. A longer queue only makes questions time out.
-      STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-8}
+      # Unfinished calls per worker. One answer takes about 15 s on a laptop CPU,
+      # so a longer queue would only make questions time out.
+      STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-3}
       STRATUM_EVENT_LOG_PATH: /data/events.redb
       OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4318
       RUST_LOG: ${GATEWAY_LOG:-warn,stratum_gateway=info}
@@ -107,7 +113,11 @@ services:
       DOCMIND_GATEWAY_URL: http://gateway:8080
       DOCMIND_GATEWAY_TOKEN: ia-docmind
       DOCMIND_LLM_MODEL: ${MODEL:-qwen2.5:0.5b}
-      DOCMIND_QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-30}
+      # Below the gateway's own limit of 120 s per worker call.
+      DOCMIND_QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-110}
+      # Per server process, of which there are two. About what the workers accept, so
+      # that questions are refused here, before any search work is spent on them.
+      DOCMIND_MAX_ACTIVE_QUERIES: ${ACTIVE_QUERIES:-4}
       # The load tests send far more than one person would.
       DOCMIND_REQUESTS_PER_MINUTE: 1000000
       DOCMIND_REQUESTS_PER_IP_PER_MINUTE: 1000000

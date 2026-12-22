@@ -43,8 +43,8 @@ API = "http://127.0.0.1:8000"
 GATEWAY = "http://127.0.0.1:8080"
 WORKER_1 = "http://127.0.0.1:9001"
 HEADERS = {"X-API-Key": "local-demo-key"}
-CLIENT_TIMEOUT_SECONDS = 60.0
-SETTLE_TIMEOUT_SECONDS = 90.0
+CLIENT_TIMEOUT_SECONDS = 150.0  # longer than any query deadline used here
+SETTLE_TIMEOUT_SECONDS = 180.0
 
 # Service targets, fixed before the first measurement.
 MIN_ANSWERED = 0.99
@@ -340,9 +340,9 @@ async def faults(
     # One worker alone must be able to carry the load, or losing the other
     # would fail for lack of capacity and show nothing about the software.
     rate = round(0.7 * capacity / 2, 3)
-    # The fault outlasts DocMind's 30 s query deadline. A shorter one would let
+    # The fault outlasts DocMind's query deadline. A shorter one would let
     # stuck questions finish afterwards and count as answered.
-    phases = (10.0, 45.0, 20.0) if mode == "stand-in" else (60.0, 120.0, 120.0)
+    phases = (10.0, 45.0, 20.0) if mode == "stand-in" else (60.0, 420.0, 120.0)
     found = Faults(compose, mode).all(usual_seconds)
     results = []
     await run_load(rate, 5, seed=0)  # warm up, not measured

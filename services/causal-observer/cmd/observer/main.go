@@ -1,23 +1,6 @@
-// Package main: stratum-causal-observer.
-//
-// SCOPE, STATED HONESTLY
-// =======================
-// The observer reads RoutingDecisionPayload from the event log. A scored
-// semantic decision can include a snapshot of the selected worker's signals.
-// RFC-001 describes a broader request lifecycle and more routing context.
-//
-// WHAT THIS DOES
-// ================
-// Invokes dump_events (stratum-replay's bin, see that file's own doc
-// comment) as a subprocess against a given event log path, decodes
-// each event via the eventlog package (a hand-written bincode
-// decoder matching the real Rust struct layouts, verified field by
-// field against the actual source), and reports summary statistics:
-// total event count, per-worker routing decision count, and per-
-// strategy routing decision count. This is the concrete thing this
-// service can prove works correctly against real data today; a full
-// OpenTelemetry export pipeline is the natural next extension once
-// this core is trustworthy, not built speculatively ahead of it.
+// Package main summarizes Stratum routing decisions from a closed event log.
+// The Rust exporter owns redb access. Only fully read, successful exports
+// produce reports, including when optional snapshot coverage is requested.
 package main
 
 import (
@@ -53,29 +36,25 @@ func main() {
 		os.Exit(2)
 	}
 
-	events, err := readAllEvents(*eventLogPath, *dumpEventsBin, *stratumReplayDir)
+	report, err := readReport(*eventLogPath, *dumpEventsBin, *stratumReplayDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "stratum-causal-observer: %v\n", err)
 		os.Exit(1)
 	}
 
-	report := summarize(events)
 	report.Print(os.Stdout)
 	if *oracleReport {
 		report.PrintOracleCoverage(os.Stdout)
 	}
 }
 
-// readAllEvents runs dump_events (either a pre-built binary, or via
-// `cargo run` from the stratum-replay crate directory) against
-// eventLogPath and decodes every event it emits.
-func readAllEvents(eventLogPath, dumpEventsBin, stratumReplayDir string) ([]eventlog.ReplayEvent, error) {
+func readReport(eventLogPath, dumpEventsBin, stratumReplayDir string) (Report, error) {
 	var cmd *exec.Cmd
 	if dumpEventsBin != "" {
 		cmd = exec.Command(dumpEventsBin, "--path", eventLogPath)
 	} else {
 		if stratumReplayDir == "" {
-			return nil, fmt.Errorf("either -dump-events-bin or -stratum-replay-dir must be set")
+			return Report{}, fmt.Errorf("either -dump-events-bin or -stratum-replay-dir must be set")
 		}
 		cmd = exec.Command("cargo", "run", "--quiet", "--bin", "dump_events", "--", "--path", eventLogPath)
 		cmd.Dir = stratumReplayDir
@@ -83,76 +62,56 @@ func readAllEvents(eventLogPath, dumpEventsBin, stratumReplayDir string) ([]even
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("creating stdout pipe: %w", err)
+		return Report{}, fmt.Errorf("creating stdout pipe: %w", err)
 	}
 	cmd.Stderr = os.Stderr // pass dump_events' own diagnostic output straight through
 
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("starting dump_events: %w", err)
+		return Report{}, fmt.Errorf("starting dump_events: %w", err)
 	}
 
-	events, readErr := decodeStream(stdout)
-
-	waitErr := cmd.Wait()
-	if waitErr != nil {
-		return nil, fmt.Errorf("dump_events exited with error: %w", waitErr)
-	}
+	report, readErr := summarizeStream(stdout)
 	if readErr != nil {
-		return nil, fmt.Errorf("decoding dump_events output: %w", readErr)
+		// Let a writer blocked on a full pipe observe the reader's exit.
+		_ = stdout.Close()
 	}
-	return events, nil
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return Report{}, fmt.Errorf("decoding dump_events output: %w", readErr)
+	}
+	if waitErr != nil {
+		return Report{}, fmt.Errorf("dump_events exited with error: %w", waitErr)
+	}
+	return report, nil
 }
 
-// decodeStream reads dump_events' length-prefixed stream: a 4-byte
-// little-endian u32 length, then that many bytes of
-// bincode::serialize(&ReplayEvent), repeated until EOF. See
-// dump_events.rs's own doc comment for this exact format.
-func decodeStream(r io.Reader) ([]eventlog.ReplayEvent, error) {
-	br := bufio.NewReader(r)
-	var events []eventlog.ReplayEvent
-
+// Each frame has a little-endian u32 byte length. Limit reads to that
+// frame and keep only the current event and the aggregate counters.
+func summarizeStream(r io.Reader) (Report, error) {
+	report := Report{
+		RoutingDecisionsByWorker:   map[string]int{},
+		RoutingDecisionsByStrategy: map[string]int{},
+	}
+	frame := io.LimitedReader{R: bufio.NewReader(r)}
+	var prefix [4]byte
 	for {
-		var lenBuf [4]byte
-		_, err := io.ReadFull(br, lenBuf[:])
+		_, err := io.ReadFull(frame.R, prefix[:])
 		if err == io.EOF {
-			break // clean end of stream
+			return report, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("reading length prefix: %w", err)
+			return Report{}, fmt.Errorf("reading length prefix: %w", err)
 		}
-		length := binary.LittleEndian.Uint32(lenBuf[:])
-
-		eventBytes := make([]byte, length)
-		if _, err := io.ReadFull(br, eventBytes); err != nil {
-			return nil, fmt.Errorf("reading %d-byte event body: %w", length, err)
-		}
-
-		event, err := eventlog.DecodeReplayEvent(bufio.NewReader(byteSliceReader(eventBytes)))
+		frame.N = int64(binary.LittleEndian.Uint32(prefix[:]))
+		event, err := eventlog.DecodeReplayEvent(&frame)
 		if err != nil {
-			return nil, fmt.Errorf("decoding event: %w", err)
+			return Report{}, fmt.Errorf("decoding event %d: %w", report.TotalEvents+1, err)
 		}
-		events = append(events, event)
+		if frame.N != 0 {
+			return Report{}, fmt.Errorf("event %d: %d unconsumed frame bytes", report.TotalEvents+1, frame.N)
+		}
+		report.observe(event)
 	}
-
-	return events, nil
-}
-
-func byteSliceReader(b []byte) io.Reader {
-	return &sliceReaderMain{data: b}
-}
-
-type sliceReaderMain struct {
-	data []byte
-	pos  int
-}
-
-func (s *sliceReaderMain) Read(p []byte) (int, error) {
-	if s.pos >= len(s.data) {
-		return 0, io.EOF
-	}
-	n := copy(p, s.data[s.pos:])
-	s.pos += n
-	return n, nil
 }
 
 // Report is the summary this service produces from a real event log.
@@ -166,36 +125,24 @@ type Report struct {
 	PartialOracleSnapshot      int
 }
 
-func summarize(events []eventlog.ReplayEvent) Report {
-	report := Report{
-		TotalEvents:                len(events),
-		RoutingDecisionsByWorker:   map[string]int{},
-		RoutingDecisionsByStrategy: map[string]int{},
+func (r *Report) observe(event eventlog.ReplayEvent) {
+	r.TotalEvents++
+	payload, err := eventlog.DecodeRoutingDecisionPayload(event.Payload)
+	if err != nil {
+		// Ingress and other event kinds are opaque at this layer.
+		r.UndecodableAsRouting++
+		return
 	}
-
-	for _, event := range events {
-		payload, err := eventlog.DecodeRoutingDecisionPayload(event.Payload)
-		if err != nil {
-			// Not every event is necessarily a routing decision, see
-			// eventlog.DecodeRoutingDecisionPayload's own doc comment.
-			// Skip, don't fail the whole report over one event kind
-			// this service doesn't yet know how to interpret.
-			report.UndecodableAsRouting++
-			continue
-		}
-		report.RoutingDecisionsByWorker[payload.SelectedWorkerID]++
-		report.RoutingDecisionsByStrategy[payload.StrategyName]++
-		switch {
-		case payload.HasOracleSnapshot():
-			report.WithOracleSnapshot++
-		case payload.HasPartialOracleSnapshot():
-			report.PartialOracleSnapshot++
-		default:
-			report.WithoutOracleSnapshot++
-		}
+	r.RoutingDecisionsByWorker[payload.SelectedWorkerID]++
+	r.RoutingDecisionsByStrategy[payload.StrategyName]++
+	switch {
+	case payload.HasOracleSnapshot():
+		r.WithOracleSnapshot++
+	case payload.HasPartialOracleSnapshot():
+		r.PartialOracleSnapshot++
+	default:
+		r.WithoutOracleSnapshot++
 	}
-
-	return report
 }
 
 func (r Report) Print(w io.Writer) {

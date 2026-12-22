@@ -39,6 +39,9 @@
 //! `STRATUM_MAX_IN_FLIGHT` (default 64): unfinished requests allowed per
 //! worker under the semantic strategy. Requests beyond it get a 429.
 //!
+//! `STRATUM_PREFIX_BLOCKS` (default 4096): 64-byte prompt blocks remembered per
+//! worker under the semantic strategy. Set it near what the backend can cache.
+//!
 //! `STRATUM_WORKER_1_URL` (optional, no default, worker-0-only if
 //! unset): registers a second worker alongside worker-0. Exists
 //! specifically for benchmarking SemanticRouter's health tracking
@@ -56,10 +59,22 @@
 
 use stratum_gateway::ingress::{build_router, AppState, DEFAULT_MAX_IN_FLIGHT_PER_WORKER};
 use stratum_gateway::telemetry::init_telemetry;
+use stratum_router::cache_hit_index::DEFAULT_MAX_BLOCKS;
 use stratum_router::router::WorkerSpec;
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+/// Read a positive whole number, or use `default` when the variable is unset.
+fn env_count(key: &str, default: usize) -> usize {
+    match std::env::var(key) {
+        Ok(value) => match value.parse() {
+            Ok(count) if count > 0 => count,
+            _ => panic!("{key}={value} is not a positive whole number"),
+        },
+        Err(_) => default,
+    }
 }
 
 #[tokio::main]
@@ -93,7 +108,13 @@ async fn main() {
                 "  if cache-oracle isn't reachable there, routing falls back to \
                  round-robin automatically until it is (see main.rs doc comment)"
             );
-            AppState::with_semantic_router(node_id, &event_log_path, workers, cache_oracle_url)
+            AppState::with_prefix_blocks(
+                node_id,
+                &event_log_path,
+                workers,
+                cache_oracle_url,
+                env_count("STRATUM_PREFIX_BLOCKS", DEFAULT_MAX_BLOCKS),
+            )
         }
         other => {
             panic!(
@@ -103,13 +124,8 @@ async fn main() {
         }
     };
 
-    state.max_in_flight_per_worker = match std::env::var("STRATUM_MAX_IN_FLIGHT") {
-        Ok(limit) => match limit.parse() {
-            Ok(limit) if limit > 0 => limit,
-            _ => panic!("STRATUM_MAX_IN_FLIGHT={limit} is not a positive whole number"),
-        },
-        Err(_) => DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
-    };
+    state.max_in_flight_per_worker =
+        env_count("STRATUM_MAX_IN_FLIGHT", DEFAULT_MAX_IN_FLIGHT_PER_WORKER);
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr.as_str())

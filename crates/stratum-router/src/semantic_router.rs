@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::backpressure::{BackpressureController, BackpressureDecision, RouterSlaClass};
-use crate::cache_hit_index::CacheHitIndex;
+use crate::cache_hit_index::{CacheHitIndex, DEFAULT_MAX_BLOCKS};
 use crate::consistent_hash::affinity_bucket;
 use crate::router::{RouterError, RouterStrategy, RoutingDecision, WorkerSpec};
 use crate::scoring::{best_candidates, RoutingSignals, ScoreWeights};
@@ -123,6 +123,8 @@ pub struct SemanticRouter<P: WorkerSignalsProvider> {
     /// explicitly discarded and overwritten with this index's result
     /// ,see route()'s scoring section.
     cache_hit_indices: Arc<RwLock<HashMap<String, CacheHitIndex>>>,
+    /// Prompt blocks remembered per worker.
+    prefix_blocks: usize,
 }
 
 impl<P: WorkerSignalsProvider> SemanticRouter<P> {
@@ -138,7 +140,15 @@ impl<P: WorkerSignalsProvider> SemanticRouter<P> {
             weights: Arc::new(RwLock::new(ScoreWeights::equal())),
             rotation: std::sync::atomic::AtomicU64::new(0),
             cache_hit_indices: Arc::new(RwLock::new(HashMap::new())),
+            prefix_blocks: DEFAULT_MAX_BLOCKS,
         }
+    }
+
+    /// Remember this many prompt blocks per worker. Remembering more than the
+    /// backend caches makes the router expect reuse that will not happen.
+    pub fn with_prefix_blocks(mut self, prefix_blocks: usize) -> Self {
+        self.prefix_blocks = prefix_blocks;
+        self
     }
 
     /// Replace the routing score weights. Nothing calls this in production yet.
@@ -162,7 +172,7 @@ impl<P: WorkerSignalsProvider> SemanticRouter<P> {
         let mut indices = self.cache_hit_indices.write().unwrap();
         indices
             .entry(worker_id.to_string())
-            .or_insert_with(CacheHitIndex::with_defaults)
+            .or_insert_with(|| CacheHitIndex::new(self.prefix_blocks))
             .insert(prompt);
     }
 
@@ -659,6 +669,16 @@ mod tests {
             assert_eq!(route(LONG_PROMPT), first);
             assert_eq!(route(&other), second);
         }
+    }
+
+    #[test]
+    fn a_worker_is_forgotten_as_warm_once_newer_prompts_fill_the_index() {
+        let router = test_router(MockSignalsProvider::warmed(RoutingSignals::neutral()))
+            .with_prefix_blocks(1);
+        router.record_routing_outcome("worker-1", LONG_PROMPT);
+        assert!(router.local_cache_hit_prob("worker-1", LONG_PROMPT) > 0.0);
+        router.record_routing_outcome("worker-1", &"x".repeat(100));
+        assert_eq!(router.local_cache_hit_prob("worker-1", LONG_PROMPT), 0.0);
     }
 
     #[test]

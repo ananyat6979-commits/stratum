@@ -206,7 +206,7 @@ end-to-end latency benefit from SemanticRouter's cache-hit-aware
 routing over simple round-robin. This describes
 the conditions of this run, not a claim that the mechanism is broken (Phase 1 already
 confirmed SemanticRouter's routing overhead is real but small, and
-`stratum-router`'s own 84 tests confirm the cache-hit index and
+`stratum-router`'s own tests confirm the cache-hit index and
 scoring logic work correctly in isolation), and not a claim that a
 real effect couldn't exist under different conditions (see "What this
 result does not rule out" below).

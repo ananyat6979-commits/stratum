@@ -355,6 +355,8 @@ enum SelectError {
 
 /// Choose a worker, log the decision and count the request against the worker.
 ///
+/// Blocks on a disk commit, so call it from a blocking thread.
+///
 /// ingress_event_id=0 for now, this gateway does not yet write a
 /// RequestIngressEvent to the log before routing (that's the full
 /// causal.proto RFC-001 wiring, not yet built here). Using 0 as a placeholder
@@ -480,28 +482,33 @@ async fn handle_chat_completions(
 
     // The guard is held to the end of the handler, so a disconnected client is
     // uncounted too.
-    let (routing_decision, _in_flight) =
-        match select_worker(&state, &inference_request.replay_key, prompt_text) {
-            Ok(selected) => selected,
-            Err(SelectError::AtCapacity) => {
-                tracing::warn!("request rejected: every worker is at its in-flight limit");
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({ "error": "every worker is at its in-flight limit" })),
-                )
-                    .into_response();
-            }
-            Err(SelectError::Routing(e)) => {
-                tracing::warn!(error = %e, "routing failed");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({
-                        "error": format!("routing failed: {e}"),
-                    })),
-                )
-                    .into_response();
-            }
-        };
+    let selection = {
+        let state = state.clone();
+        let replay_key = inference_request.replay_key.clone();
+        let prompt = prompt_text.clone();
+        tokio::task::spawn_blocking(move || select_worker(&state, &replay_key, &prompt)).await
+    };
+    let (routing_decision, _in_flight) = match selection.expect("worker selection must not panic") {
+        Ok(selected) => selected,
+        Err(SelectError::AtCapacity) => {
+            tracing::warn!("request rejected: every worker is at its in-flight limit");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "every worker is at its in-flight limit" })),
+            )
+                .into_response();
+        }
+        Err(SelectError::Routing(e)) => {
+            tracing::warn!(error = %e, "routing failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": format!("routing failed: {e}"),
+                })),
+            )
+                .into_response();
+        }
+    };
 
     // Dispatch to the routed worker. Forwards the already-parsed request
     // as an Ollama-compatible /api/generate call. Worker unreachability
@@ -1087,6 +1094,34 @@ mod tests {
                 .expect("gateway response");
             assert_eq!(response.status(), expected);
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_log_commit_does_not_stall_other_tasks() {
+        let state = test_state_with_unreachable_worker();
+        let log = Arc::clone(&state.event_log);
+        let (locked, log_is_locked) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // Stand in for a slow disk by holding the log's write lock.
+        let holder = std::thread::spawn(move || {
+            log.append_with(1, vec![], || {
+                locked.send(()).expect("test is waiting");
+                released.recv().expect("test releases the log");
+                Ok::<_, stratum_replay::event_log::EventLogError>(((), vec![]))
+            })
+        });
+        log_is_locked.await.expect("log locked");
+
+        let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
+        let request = tokio::spawn(build_router(state).oneshot(json_request(body, None)));
+        // On this single thread, the timer can only fire if the request yields.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!request.is_finished());
+
+        release.send(()).expect("log holder is waiting");
+        let response = request.await.expect("request task").expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        holder.join().expect("log holder").expect("append");
     }
 
     #[tokio::test]

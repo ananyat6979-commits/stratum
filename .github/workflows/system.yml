@@ -1,0 +1,83 @@
+name: System
+
+# Builds DocMind and the gateway, starts everything with one command, and
+# breaks a worker while questions arrive. The full measurement takes about half
+# an hour, so it runs only when asked for from the Actions tab.
+on:
+  pull_request:
+    branches: [main]
+    paths: ["system/**", "crates/**", "protos/**", ".github/workflows/system.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    name: Start, ask, lose a worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_FILE: system/compose.yml:system/compose.stand-in.yml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Start the system
+        run: docker compose up --build --wait --wait-timeout 300
+      - name: Lose one worker under load
+        run: |
+          uv run system/bench.py faults --mode stand-in --capacity 16 --only worker_stopped --out result.json
+          uv run system/bench.py table result.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Show logs
+        if: failure()
+        run: docker compose logs --tail 100
+
+  measure:
+    if: github.event_name != 'pull_request'
+    name: Measure (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: stand-in
+            files: system/compose.yml:system/compose.stand-in.yml
+            rates: 4 8 12 14 16 20
+            step_seconds: 40
+            capacity: 16
+          - mode: model
+            files: system/compose.yml
+            rates: 0.05 0.1 0.15 0.2 0.3 0.4 0.6
+            step_seconds: 180
+            capacity: ""
+    env:
+      COMPOSE_FILE: ${{ matrix.files }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Start the system
+        run: docker compose up --build --wait --wait-timeout 900
+      - name: Raise the load until a target is missed
+        run: uv run system/bench.py ramp --mode ${{ matrix.mode }} --rates ${{ matrix.rates }} --seconds ${{ matrix.step_seconds }} --out results/${{ matrix.mode }}-ramp.json
+      - name: Break each part
+        run: |
+          capacity="${{ matrix.capacity }}"
+          capacity="${capacity:-$(jq '.highest_rate_held // 0.05' results/${{ matrix.mode }}-ramp.json)}"
+          uv run system/bench.py faults --mode ${{ matrix.mode }} --capacity "$capacity" --out results/${{ matrix.mode }}-faults.json
+      - name: Summarise
+        if: always()
+        run: uv run system/bench.py table results/*.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.mode }}
+          path: results
+      - name: Show logs
+        if: failure()
+        run: docker compose logs --tail 100

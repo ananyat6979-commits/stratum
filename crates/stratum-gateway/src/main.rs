@@ -3,6 +3,7 @@
 //! Binds the Axum router built in `ingress.rs` to a TCP listener and
 //! serves it. There is no config file. `GET /health` answers while the process
 //! runs, and a termination signal lets requests in progress finish.
+//! `stratum-gateway healthcheck` asks a gateway on this machine whether it is up.
 //!
 //! # Configuration via environment variables
 //!
@@ -84,12 +85,28 @@ fn env_count(key: &str, default: usize) -> usize {
     }
 }
 
+/// Exit status for a container health check, whose image has no shell or curl.
+async fn healthcheck(port: &str) -> std::process::ExitCode {
+    let reply = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await;
+    match reply {
+        Ok(reply) if reply.status().is_success() => std::process::ExitCode::SUCCESS,
+        _ => std::process::ExitCode::FAILURE,
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
+    let port = env_or("STRATUM_GATEWAY_PORT", "8080");
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        return healthcheck(&port).await;
+    }
     let trace_exporter = init_telemetry();
 
     let strategy = env_or("STRATUM_ROUTING_STRATEGY", "semantic");
-    let port = env_or("STRATUM_GATEWAY_PORT", "8080");
     let node_id = env_or("STRATUM_NODE_ID", "gateway-node-0");
     let event_log_path = env_or("STRATUM_EVENT_LOG_PATH", "gateway_event_log.redb");
     let worker_0_url = env_or("STRATUM_WORKER_0_URL", "http://127.0.0.1:11434");
@@ -156,6 +173,7 @@ async fn main() {
             eprintln!("could not flush traces: {e}");
         }
     }
+    std::process::ExitCode::SUCCESS
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM, which is how containers are stopped.

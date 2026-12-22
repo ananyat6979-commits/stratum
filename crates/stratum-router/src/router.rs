@@ -126,6 +126,12 @@ impl std::fmt::Display for RouterError {
     }
 }
 
+impl From<EventLogError> for RouterError {
+    fn from(e: EventLogError) -> Self {
+        Self::EventLog(e)
+    }
+}
+
 /// Core routing interface. All routing algorithms implement this trait.
 ///
 /// # Contract
@@ -262,37 +268,34 @@ pub fn route_and_log(
     workers: &[WorkerSpec],
     log: &AppendOnlyEventLog,
 ) -> Result<(RoutingDecision, ReplayEvent), RouterError> {
-    let decision = strategy.route(replay_key, prompt, workers)?;
-
-    // Serialize the routing decision as the event payload.
-    // This is intentionally a simple struct, not the full causal.proto
-    // RoutingDecisionEvent, the proto layer is added in Phase 3 when
-    // the oracle state snapshot becomes meaningful.
-    let payload = RoutingDecisionPayload {
-        replay_key: replay_key.to_string(),
-        selected_worker_id: decision.worker.worker_id.clone(),
-        routing_score: decision.score,
-        strategy_name: strategy.strategy_name().to_string(),
-        reason: decision.reason.clone(),
-        oracle_cache_hit_prob: decision.oracle_snapshot.as_ref().map(|s| s.cache_hit_prob),
-        oracle_predicted_latency_ms: decision
-            .oracle_snapshot
-            .as_ref()
-            .map(|s| s.predicted_latency_ms),
-        oracle_sla_affinity: decision.oracle_snapshot.as_ref().map(|s| s.sla_affinity),
-        oracle_kv_pressure: decision.oracle_snapshot.as_ref().map(|s| s.kv_pressure),
-        oracle_n_observations: decision.oracle_snapshot.as_ref().map(|s| s.n_observations),
-    };
-
-    let payload_bytes =
-        bincode::serialize(&payload).expect("RoutingDecisionPayload serialization must not fail");
-
     let event_id = uuid::Uuid::new_v4().as_u128();
-    let event = log
-        .append(event_id, vec![ingress_event_id], payload_bytes)
-        .map_err(RouterError::EventLog)?;
+    // Routing inside the append keeps the log in decision order under
+    // concurrency. Replay depends on that order.
+    log.append_with(event_id, vec![ingress_event_id], || {
+        let decision = strategy.route(replay_key, prompt, workers)?;
 
-    Ok((decision, event))
+        // Serialize the routing decision as the event payload.
+        // This is intentionally a simple struct, not the full causal.proto
+        // RoutingDecisionEvent, the proto layer is added in Phase 3 when
+        // the oracle state snapshot becomes meaningful.
+        let snapshot = decision.oracle_snapshot.as_ref();
+        let payload = RoutingDecisionPayload {
+            replay_key: replay_key.to_string(),
+            selected_worker_id: decision.worker.worker_id.clone(),
+            routing_score: decision.score,
+            strategy_name: strategy.strategy_name().to_string(),
+            reason: decision.reason.clone(),
+            oracle_cache_hit_prob: snapshot.map(|s| s.cache_hit_prob),
+            oracle_predicted_latency_ms: snapshot.map(|s| s.predicted_latency_ms),
+            oracle_sla_affinity: snapshot.map(|s| s.sla_affinity),
+            oracle_kv_pressure: snapshot.map(|s| s.kv_pressure),
+            oracle_n_observations: snapshot.map(|s| s.n_observations),
+        };
+
+        let payload_bytes = bincode::serialize(&payload)
+            .expect("RoutingDecisionPayload serialization must not fail");
+        Ok((decision, payload_bytes))
+    })
 }
 
 /// The payload written to the event log for each routing decision.

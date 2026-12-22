@@ -154,11 +154,12 @@ impl AppState {
         workers: Vec<WorkerSpec>,
         rate_limiter: RateLimiter,
     ) -> Self {
-        let (event_log, worker_client) = Self::open_log_and_client(event_log_path);
+        let node_id = node_id.into();
+        let (event_log, worker_client) = Self::open_log_and_client(event_log_path, &node_id);
 
         Self {
             rate_limiter: Arc::new(rate_limiter),
-            node_id: node_id.into(),
+            node_id,
             router: Arc::new(RoundRobinRouter::new()),
             event_log: Arc::new(event_log),
             workers,
@@ -205,7 +206,8 @@ impl AppState {
         initial_workers: Vec<WorkerSpec>,
         cache_oracle_base_url: impl Into<String>,
     ) -> Self {
-        let (event_log, worker_client) = Self::open_log_and_client(&event_log_path);
+        let node_id = node_id.into();
+        let (event_log, worker_client) = Self::open_log_and_client(event_log_path, &node_id);
 
         let registry = Arc::new(WorkerRegistry::new());
         for worker in &initial_workers {
@@ -239,7 +241,7 @@ impl AppState {
 
         Self {
             rate_limiter: Arc::new(RateLimiter::with_defaults()),
-            node_id: node_id.into(),
+            node_id,
             router,
             event_log: Arc::new(event_log),
             workers: initial_workers,
@@ -254,8 +256,9 @@ impl AppState {
     /// error handling.
     fn open_log_and_client(
         event_log_path: impl AsRef<std::path::Path>,
+        node_id: &Arc<str>,
     ) -> (AppendOnlyEventLog, reqwest::Client) {
-        let event_log = AppendOnlyEventLog::open(event_log_path, "gateway-node-0")
+        let event_log = AppendOnlyEventLog::open(event_log_path, Arc::clone(node_id))
             .expect("failed to open event log, check the path is writable");
         // 120s, not 30s. Measured on real hardware: phi3:mini on this dev
         // machine (CPU-only inference, no GPU acceleration active per
@@ -994,6 +997,19 @@ mod tests {
         let response = app.oneshot(json_request(body, None)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn decisions_are_logged_under_the_configured_node_id() {
+        let state = test_state_with_unreachable_worker();
+        let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
+        build_router(state.clone())
+            .oneshot(json_request(body, None))
+            .await
+            .expect("gateway response");
+        let events = state.event_log.load_all().expect("read event log");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].emitter_node_id, "test-node-0");
     }
 
     #[tokio::test]

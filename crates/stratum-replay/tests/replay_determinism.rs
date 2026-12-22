@@ -143,6 +143,39 @@ fn routing_decisions_reproduce_100_percent() {
 }
 
 #[test]
+fn concurrent_decisions_replay_in_log_order() {
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 50;
+
+    let workers: Vec<WorkerSpec> = (0..3).map(WorkerSpec::test_worker).collect();
+    let log = AppendOnlyEventLog::open(temp_log_path(), "node-0").unwrap();
+    let router = RoundRobinRouter::new();
+
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                for _ in 0..PER_THREAD {
+                    route_and_log(&router, "key", "prompt", 0, &workers, &log).unwrap();
+                }
+            });
+        }
+    });
+
+    let replay_router = RoundRobinRouter::new();
+    let mismatched = log
+        .load_all()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            let logged: RoutingDecisionPayload = bincode::deserialize(&event.payload).unwrap();
+            let replayed = replay_router.route("key", "prompt", &workers).unwrap();
+            replayed.worker.worker_id != logged.selected_worker_id
+        })
+        .count();
+    assert_eq!(mismatched, 0, "of {} decisions", THREADS * PER_THREAD);
+}
+
+#[test]
 fn event_log_causal_dependency_chain_is_intact() {
     // Verify that every routing decision event in the log has exactly
     // one dependency (its ingress event), and that dependency ID actually

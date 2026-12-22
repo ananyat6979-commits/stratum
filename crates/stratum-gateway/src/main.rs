@@ -38,6 +38,9 @@
 //! DatabaseAlreadyOpen error once already, in stratum-gateway's own
 //! test suite, before tests were given per-call unique paths.
 //!
+//! `STRATUM_NODE_ID` (default `gateway-node-0`): recorded in every event this
+//! gateway logs. Give each instance its own so their logs can be told apart.
+//!
 //! `STRATUM_WORKER_1_URL` (optional, no default, worker-0-only if
 //! unset): registers a second worker alongside worker-0. Exists
 //! specifically for benchmarking SemanticRouter's health tracking
@@ -67,6 +70,7 @@ async fn main() {
 
     let strategy = env_or("STRATUM_ROUTING_STRATEGY", "semantic");
     let port = env_or("STRATUM_GATEWAY_PORT", "8080");
+    let node_id = env_or("STRATUM_NODE_ID", "gateway-node-0");
     let event_log_path = env_or("STRATUM_EVENT_LOG_PATH", "gateway_event_log.redb");
     let worker_0_url = env_or("STRATUM_WORKER_0_URL", "http://127.0.0.1:11434");
     let cache_oracle_url = env_or("STRATUM_CACHE_ORACLE_URL", "http://127.0.0.1:8001");
@@ -81,7 +85,7 @@ async fn main() {
     let state = match strategy.as_str() {
         "round_robin" => {
             println!("stratum-gateway: routing strategy = round_robin");
-            AppState::new("gateway-node-0", &event_log_path, workers)
+            AppState::new(node_id, &event_log_path, workers)
         }
         "semantic" => {
             println!(
@@ -91,12 +95,7 @@ async fn main() {
                 "  if cache-oracle isn't reachable there, routing falls back to \
                  round-robin automatically until it is (see main.rs doc comment)"
             );
-            AppState::with_semantic_router(
-                "gateway-node-0",
-                &event_log_path,
-                workers,
-                cache_oracle_url,
-            )
+            AppState::with_semantic_router(node_id, &event_log_path, workers, cache_oracle_url)
         }
         other => {
             panic!(

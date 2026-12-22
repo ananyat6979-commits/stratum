@@ -228,10 +228,37 @@ impl AppendOnlyEventLog {
         dependency_ids: Vec<u128>,
         payload: Vec<u8>,
     ) -> Result<ReplayEvent, EventLogError> {
+        self.append_with(event_id, dependency_ids, || Ok(((), payload)))
+            .map(|((), event)| event)
+    }
+
+    /// Append the payload returned by `build`, which runs under the write lock.
+    ///
+    /// Log order therefore matches the order in which `build` ran. Replaying a
+    /// stateful decision, such as a rotation counter, depends on that. `build`
+    /// must not append to the same log. If it fails, nothing is written.
+    pub fn append_with<T, E: From<EventLogError>>(
+        &self,
+        event_id: u128,
+        dependency_ids: Vec<u128>,
+        build: impl FnOnce() -> Result<(T, Vec<u8>), E>,
+    ) -> Result<(T, ReplayEvent), E> {
         let mut last_ts_guard = self.last_written_ts.lock().unwrap();
+        let (value, payload) = build()?;
+        let event = self.write_event(&mut last_ts_guard, event_id, dependency_ids, payload)?;
+        Ok((value, event))
+    }
+
+    fn write_event(
+        &self,
+        last_written_ts: &mut Option<u64>,
+        event_id: u128,
+        dependency_ids: Vec<u128>,
+        payload: Vec<u8>,
+    ) -> Result<ReplayEvent, EventLogError> {
         let lamport_ts = self.clock.tick();
 
-        if let Some(last) = *last_ts_guard {
+        if let Some(last) = *last_written_ts {
             if lamport_ts <= last {
                 return Err(EventLogError::NonMonotonicTimestamp {
                     attempted: lamport_ts,
@@ -257,7 +284,7 @@ impl AppendOnlyEventLog {
         }
         write_txn.commit()?;
 
-        *last_ts_guard = Some(lamport_ts);
+        *last_written_ts = Some(lamport_ts);
         Ok(event)
     }
 

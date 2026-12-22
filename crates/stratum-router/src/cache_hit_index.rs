@@ -25,15 +25,17 @@ pub const DEFAULT_MAX_BLOCKS: usize = 4096;
 /// FNV-1a is fixed across processes, unlike the standard library's hasher. A
 /// collision can only change a score.
 fn prefix_hashes(prompt: &str) -> impl Iterator<Item = u64> + '_ {
-    prompt.as_bytes().chunks_exact(PREFIX_BLOCK_BYTES).scan(
-        0xcbf29ce484222325,
-        |hash: &mut u64, block| {
+    prompt
+        .as_bytes()
+        .as_chunks::<PREFIX_BLOCK_BYTES>()
+        .0
+        .iter()
+        .scan(0xcbf29ce484222325, |hash: &mut u64, block| {
             for byte in block {
                 *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
             }
             Some(*hash)
-        },
-    )
+        })
 }
 
 /// Recently completed prompt prefixes for one worker, evicting the least

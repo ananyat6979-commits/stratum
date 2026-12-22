@@ -10,7 +10,7 @@ name: stratum-docmind
 x-docmind: &docmind
   image: ${DOCMIND_IMAGE:-docmind:system}
   build:
-    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#4e5b526edaf29a7260cbfbdab5e0a310b55f6304}
+    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#4ca003494ec90cc41cabd8f353dce52407b89d3c}
 
 x-worker: &worker
   image: ollama/ollama:0.40.25
@@ -60,6 +60,8 @@ services:
       STRATUM_BIND_ADDRESS: 0.0.0.0
       STRATUM_WORKER_0_URL: http://worker-0:11434
       STRATUM_WORKER_1_URL: http://worker-1:11434
+      # Four times a worker's slots. A longer queue only makes questions time out.
+      STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-8}
       STRATUM_EVENT_LOG_PATH: /data/events.redb
       OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4318
       RUST_LOG: ${GATEWAY_LOG:-warn,stratum_gateway=info}
@@ -112,6 +114,7 @@ services:
       DOCMIND_USE_RERANKER: "0"
       DOCMIND_TEST_MODE: ${DOCMIND_TEST_MODE:-0}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
     volumes:
       - docmind-data:/data
       - ./credentials.json:/system/credentials.json:ro

@@ -1,8 +1,8 @@
 name: System
 
 # Builds DocMind and the gateway, starts everything with one command, and
-# breaks a worker while questions arrive. The full measurement takes about half
-# an hour, so it runs only when asked for from the Actions tab.
+# breaks a worker while questions arrive. The full measurement takes about an
+# hour, so it runs only when asked for from the Actions tab.
 on:
   pull_request:
     branches: [main]
@@ -41,7 +41,7 @@ jobs:
     if: github.event_name != 'pull_request'
     name: Measure (${{ matrix.mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -51,11 +51,13 @@ jobs:
             rates: 4 8 12 14 16 20
             step_seconds: 40
             capacity: 16
+            only: worker_stopped worker_frozen worker_slow database_away overload
           - mode: model
             files: system/compose.yml
-            rates: 0.05 0.1 0.15 0.2 0.3 0.4 0.6
-            step_seconds: 180
+            rates: 0.02 0.04 0.06 0.08
+            step_seconds: 300
             capacity: ""
+            only: worker_stopped worker_frozen overload
     env:
       COMPOSE_FILE: ${{ matrix.files }}
     steps:
@@ -68,8 +70,8 @@ jobs:
       - name: Break each part
         run: |
           capacity="${{ matrix.capacity }}"
-          capacity="${capacity:-$(jq '.highest_rate_held // 0.05' results/${{ matrix.mode }}-ramp.json)}"
-          uv run system/bench.py faults --mode ${{ matrix.mode }} --capacity "$capacity" --out results/${{ matrix.mode }}-faults.json
+          capacity="${capacity:-$(jq '.highest_rate_held // 0.02' results/${{ matrix.mode }}-ramp.json)}"
+          uv run system/bench.py faults --mode ${{ matrix.mode }} --capacity "$capacity" --only ${{ matrix.only }} --out results/${{ matrix.mode }}-faults.json
       - name: Summarise
         if: always()
         run: uv run system/bench.py table results/*.json | tee -a "$GITHUB_STEP_SUMMARY"

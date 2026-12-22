@@ -34,7 +34,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(increase(docmind_request_duration_seconds_count{route=\"/query\",status=\"200\"}[$__range])) / sum(increase(docmind_request_duration_seconds_count{route=\"/query\"}[$__range]))",
+          "expr": "sum(increase(docmind_request_duration_seconds_count{route=\"/query\",status=\"200\"}[$__range])) / sum(increase(docmind_request_duration_seconds_count{route=~\"/query|unmatched\"}[$__range]))",
           "legendFormat": "",
           "instant": true,
           "range": false
@@ -254,7 +254,7 @@
       "id": 5,
       "type": "timeseries",
       "title": "Questions per second, by result",
-      "description": "200 answered. 503 refused or failed. 504 ran out of time.",
+      "description": "200 answered. 503 refused or failed. 504 ran out of time. Includes requests that DocMind refuses before choosing a route, as it does while the database is away.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -273,7 +273,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (status) (rate(docmind_request_duration_seconds_count{route=\"/query\"}[1m]))",
+          "expr": "sum by (status) (rate(docmind_request_duration_seconds_count{route=~\"/query|unmatched\"}[1m]))",
           "legendFormat": "{{status}}"
         }
       ],

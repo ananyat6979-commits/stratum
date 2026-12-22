@@ -1359,6 +1359,7 @@ dependencies = [
 name = "stratum-router"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bincode",
  "reqwest",
  "serde",

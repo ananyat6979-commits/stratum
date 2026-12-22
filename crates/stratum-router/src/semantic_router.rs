@@ -38,7 +38,7 @@ use crate::worker_registry::{WorkerHealth, WorkerRegistry};
 
 /// Minimum number of oracle observations before trusting oracle signals.
 /// Below this threshold, neutral signals are used (equivalent to round-robin).
-const MIN_ORACLE_PULLS: u64 = 5;
+pub(crate) const MIN_ORACLE_PULLS: u64 = 5;
 
 /// KV pressure threshold above which affinity routing is overridden.
 /// If the affinity worker's pressure exceeds this, fall through to scoring.

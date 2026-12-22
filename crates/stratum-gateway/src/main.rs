@@ -21,7 +21,8 @@
 //! below.
 //!
 //! `STRATUM_CACHE_ORACLE_URL` (default `http://127.0.0.1:8001`): only
-//! consulted when strategy=semantic. Safe even when cache-oracle isn't
+//! consulted when strategy=semantic. The gateway registers its own workers
+//! there, so worker URLs must be reachable from the oracle too. Safe even when cache-oracle isn't
 //! running, `HttpSignalsProvider`'s staleness handling degrades to
 //! neutral/unwarmed signals when the oracle is unreachable, at which
 //! point SemanticRouter's own pre-warmup fallback round-robins, an

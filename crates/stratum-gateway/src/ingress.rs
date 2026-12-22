@@ -237,11 +237,10 @@ impl AppState {
 
         // Poll every 2s, treat signals older than 10s as stale (falls back
         // to neutral/unwarmed rather than serving data that may no longer
-        // be accurate). Matches the values already manually verified live
-        // against a running cache-oracle in stratum-router's manual
-        // verification binary (crates/stratum-router/src/main.rs).
+        // be accurate).
         let signals_provider = Arc::new(HttpSignalsProvider::new(
             cache_oracle_base_url,
+            initial_workers.clone(),
             Duration::from_secs(2),
             Duration::from_secs(10),
         ));

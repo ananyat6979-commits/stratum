@@ -25,7 +25,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
 use serde_json::json;
 
@@ -39,7 +39,9 @@ use stratum_router::router::{
 use stratum_router::semantic_router::SemanticRouter;
 use stratum_router::worker_registry::{InFlightGuard, WorkerRegistry};
 
-use crate::proto::{to_inference_request, OpenAiCompatRequest};
+use crate::proto::{
+    to_inference_request, to_openai_completion, to_worker_payload, OpenAiCompatRequest,
+};
 use crate::rate_limit::RateLimiter;
 use crate::sla::{assign_sla_class, SlaClass};
 
@@ -319,6 +321,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/health", get(|| async { "ok" }))
         .with_state(state)
 }
 
@@ -532,12 +535,7 @@ async fn handle_chat_completions(
     // (connection refused, timeout, non-2xx) is a real, expected failure
     // mode in dev, no assumption here that a worker is actually running.
     let worker_url = format!("{}/api/generate", routing_decision.worker.address);
-    let worker_payload = json!({
-        "model": parsed.model,
-        "prompt": inference_request.prompt,
-        "stream": false,
-        "options": { "num_predict": inference_request.max_tokens },
-    });
+    let worker_payload = to_worker_payload(&parsed);
 
     let dispatch_result = state
         .worker_client
@@ -603,19 +601,18 @@ async fn handle_chat_completions(
                 "request dispatched successfully"
             );
 
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "replay_key": inference_request.replay_key,
-                    "sla_class": sla_class.as_str(),
-                    "routed_to_worker": routing_decision.worker.worker_id,
-                    "routing_score": routing_decision.score,
-                    "routing_reason": routing_decision.reason,
-                    "status": "dispatched",
-                    "worker_response": worker_body,
-                })),
-            )
-                .into_response()
+            // OpenAI fields first, then the gateway's own.
+            let mut reply =
+                to_openai_completion(&inference_request.replay_key, &parsed.model, &worker_body);
+            reply["replay_key"] = json!(inference_request.replay_key);
+            reply["sla_class"] = json!(sla_class.as_str());
+            reply["routed_to_worker"] = json!(routing_decision.worker.worker_id);
+            reply["routing_score"] = json!(routing_decision.score);
+            reply["routing_reason"] = json!(routing_decision.reason);
+            reply["status"] = json!("dispatched");
+            reply["worker_response"] = worker_body;
+
+            (StatusCode::OK, Json(reply)).into_response()
         }
         Ok(worker_response) => {
             let status = worker_response.status();

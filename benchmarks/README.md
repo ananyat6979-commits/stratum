@@ -3,41 +3,40 @@
 ## Core Principle
 
 Every benchmark result in `results/` is a falsifiable claim with a stated
-null hypothesis, coordinated omission correction, bootstrap confidence
-intervals, and hardware fingerprint. A number without a confidence interval
+null hypothesis, open-loop load, bootstrap confidence intervals, and hardware fingerprint. A number without a confidence interval
 is an anecdote. A benchmark without a stated hypothesis is unfalsifiable.
 
-## Coordinated Omission Correction
+## Load Generation
 
-Standard load generators (wrk, ab, locust defaults) exhibit **coordinated
-omission**: when the server is slow, the generator slows its issue rate to
-match, causing slow responses to be undersampled. The measured P99 appears
-lower than the actual P99 under sustained load.
+Requests arrive as a Poisson process. The harness draws the arrival times from
+a recorded seed before the run and sends each request at its own time, even if
+earlier ones are still waiting.
 
-STRATUM's harness corrects for this using Gil Tene's method: for each
-response that arrives late (later than one inter-arrival interval), we
-synthesize phantom measurements for all the requests that *would* have been
-issued during the slow period. This produces the P99 that clients actually
-experience, not the P99 that a naive benchmark would report.
+Standard closed-loop generators exhibit **coordinated omission**: when the
+server is slow they send less, so slow periods are undersampled. Sending on a
+fixed schedule avoids that. Latency runs from the scheduled arrival to the end
+of the reply, so every request that arrives during a stall records its own wait.
+No synthetic samples are added.
 
-**STRATUM does not publish uncorrected latency numbers.**
+Failed requests are excluded from the latencies and reported as an error rate.
+Read the two together.
 
 Reference: Tene (2015), "How NOT to measure latency",
 https://www.infoq.com/presentations/latency-pitfalls
 
-## Workload Model
-
-Requests arrive as a Poisson process (exponentially distributed
-inter-arrival times). This is the correct model for web/API traffic and
-produces realistic variance in load. Fixed inter-arrival time generators
-underestimate variance and produce optimistic tail latency measurements.
+**Results recorded before 2026-12-22 used an older generator.** It sent requests
+one at a time at even spacing, measured from the scheduled time, and then added
+synthetic samples as well. That counted stalls twice and inflated the tail. In a
+simulation of 3,000 requests with one 2 second stall, it reported a p99 of
+1,360 ms where the true value was 20 ms. Do not compare those percentiles with
+new runs.
 
 ## Statistical Reporting
 
 Every latency summary includes:
 - Point estimate (sample percentile)
 - 95% bootstrap confidence interval (non-parametric, no normality assumption)
-- Sample size (number of CO-corrected measurements)
+- Sample size (number of successful requests)
 
 Every A/B comparison includes:
 - Welch's t-test (not Student's, no equal-variance assumption)
@@ -52,7 +51,7 @@ Each benchmark run produces two files in `benchmarks/results/`:
 
 | File | Contents |
 |------|----------|
-| `<name>_<date>_<run_id>.parquet` | One row per CO-corrected measurement, with metadata columns for reproducibility |
+| `<name>_<date>_<run_id>.parquet` | One row per successful request, with metadata columns for reproducibility |
 | `<name>_<date>_<run_id>_meta.json` | Human-readable summary: config, percentiles with CIs, hardware fingerprint, git SHA |
 
 Parquet files use Snappy compression. They can be read with DuckDB,
@@ -67,10 +66,10 @@ pandas, or any Parquet reader.
 ```powershell
 # Install harness dependencies
 cd benchmarks\harness
-uv pip install pyarrow numpy scipy pyyaml httpx
+uv sync --locked
 
 # Run the baseline scenario
-python runner.py run `
+uv run python runner.py run `
     --config ..\scenarios\gateway_baseline.yaml `
     --output ..\results\
 ```

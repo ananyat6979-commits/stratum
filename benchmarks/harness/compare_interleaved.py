@@ -83,11 +83,11 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parent))
 from statistics import compute_percentiles, compare_latencies
-from coordinated_omission import LoadConfig, _run_load_async, LoadResult
+from coordinated_omission import LATENCY_METHOD, LoadConfig, LoadResult, run_load_async
 from runner import get_git_sha
 
 
-def build_load_config(scenario: dict, variant: dict) -> LoadConfig:
+def build_load_config(scenario: dict, variant: dict, arm: int) -> LoadConfig:
     """Builds a LoadConfig for one arm (variant) of the comparison.
 
     Shared fields (arrival_rate_rps, duration_seconds, warmup_seconds,
@@ -105,25 +105,16 @@ def build_load_config(scenario: dict, variant: dict) -> LoadConfig:
         warmup_seconds=int(scenario["warmup_seconds"]),
         auth_header=scenario.get("auth_header"),
         expected_status_codes=set(expected_codes) if expected_codes else None,
+        arrival_seed=int(scenario.get("arrival_seed", 0)) + arm,
     )
 
 
 async def _run_both_concurrently(
     config_a: LoadConfig, config_b: LoadConfig
 ) -> tuple[LoadResult, LoadResult]:
-    """Runs both load generators concurrently, returns (result_a, result_b).
-
-    Calls coordinated_omission's internal _run_load_async() directly,
-    NOT the public run_load() wrapper, run_load() calls asyncio.run()
-    itself, which cannot be nested inside an event loop that's already
-    running (this function is itself a coroutine, awaited from
-    run_comparison() via asyncio.run()). asyncio.gather runs both
-    coroutines on the SAME already-running event loop; each maintains
-    its own independent Poisson schedule against its own target, and
-    the awaited I/O genuinely interleaves between them. This is the
-    mechanism the module docstring above describes.
-    """
-    return await asyncio.gather(_run_load_async(config_a), _run_load_async(config_b))
+    """Run both load generators on one event loop, each with its own
+    arrival schedule, and return (result_a, result_b)."""
+    return await asyncio.gather(run_load_async(config_a), run_load_async(config_b))
 
 
 def write_result(
@@ -139,7 +130,7 @@ def write_result(
     run_scenario(), so existing tooling (runner.py, compare) can read
     these files too, not just this script's own comparison.
     """
-    latencies = result.co_corrected_latencies_ms
+    latencies = result.latencies_ms
     percentiles = compute_percentiles(latencies) if latencies else {}
 
     table = pa.table(
@@ -160,7 +151,7 @@ def write_result(
             "warmup_seconds": pa.array(
                 [result.config.warmup_seconds] * len(latencies), type=pa.int32()
             ),
-            "co_correction_enabled": pa.array([True] * len(latencies), type=pa.bool_()),
+            "latency_method": pa.array([LATENCY_METHOD] * len(latencies), type=pa.string()),
         }
     )
 
@@ -176,7 +167,9 @@ def write_result(
         "n_success": result.n_success,
         "error_rate": result.error_rate,
         "actual_rps": result.actual_rps,
-        "n_co_corrected_measurements": len(latencies),
+        "arrival_seed": result.config.arrival_seed,
+        "latency_method": LATENCY_METHOD,
+        "n_measurements": len(latencies),
         "percentiles_ms": {
             name: {
                 "estimate": ci.estimate,
@@ -203,8 +196,8 @@ def run_comparison(scenario_path: Path, output_dir: Path) -> None:
         )
         sys.exit(1)
 
-    config_a = build_load_config(scenario, variants[0])
-    config_b = build_load_config(scenario, variants[1])
+    config_a = build_load_config(scenario, variants[0], arm=0)
+    config_b = build_load_config(scenario, variants[1], arm=1)
 
     run_id = str(uuid.uuid4())[:8]
     git_sha = get_git_sha()
@@ -228,7 +221,7 @@ def run_comparison(scenario_path: Path, output_dir: Path) -> None:
     result_a, result_b = asyncio.run(_run_both_concurrently(config_a, config_b))
 
     for label, result in [(variants[0]["label"], result_a), (variants[1]["label"], result_b)]:
-        if not result.co_corrected_latencies_ms:
+        if not result.latencies_ms:
             print(
                 f"ERROR: arm '{label}' collected zero successful measurements. "
                 f"Is the gateway running at {result.config.target_url}?"
@@ -253,8 +246,8 @@ def run_comparison(scenario_path: Path, output_dir: Path) -> None:
     print(f"\nPer-percentile ({variants[0]['label']} vs {variants[1]['label']}, ms):")
     print(f"  {'Metric':<8} {variants[0]['label']:>14} {variants[1]['label']:>14} {'Delta':>10}")
     print(f"  {'-'*52}")
-    percs_a = compute_percentiles(result_a.co_corrected_latencies_ms)
-    percs_b = compute_percentiles(result_b.co_corrected_latencies_ms)
+    percs_a = compute_percentiles(result_a.latencies_ms)
+    percs_b = compute_percentiles(result_b.latencies_ms)
     for name in ["p50", "p95", "p99", "p999"]:
         delta = percs_a[name].estimate - percs_b[name].estimate
         print(
@@ -263,7 +256,7 @@ def run_comparison(scenario_path: Path, output_dir: Path) -> None:
         )
 
     stat_result = compare_latencies(
-        result_a.co_corrected_latencies_ms, result_b.co_corrected_latencies_ms
+        result_a.latencies_ms, result_b.latencies_ms
     )
     print(f"\nStatistical comparison:\n{stat_result}")
 

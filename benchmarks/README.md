@@ -74,6 +74,17 @@ uv run python runner.py run `
     --output ..\results\
 ```
 
+## Comparing Routing on Two Backends
+
+`harness/two_backend.py` compares semantic routing with round robin on two model
+servers, and refuses to start if they share a cache. It works in pairs of blocks
+and treats the pair as the sample. A pilot fixes the load and the number of
+pairs, then the main run uses new seeds. The reasoning is in the file's header.
+
+[`notebooks/two_backend_experiment.ipynb`](notebooks/two_backend_experiment.ipynb)
+runs all of it on Kaggle with one server on each of two T4 GPUs. No result has
+been recorded yet.
+
 ### Recorded commit IDs
 
 Author details were corrected across the history on 2026-12-22, which gave

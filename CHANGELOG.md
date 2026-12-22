@@ -19,6 +19,8 @@ Stratum has no tagged release yet. Entries are grouped by date.
 
 ### Added
 
+- A two-backend routing experiment with a pilot, a fixed sample size, and a Kaggle notebook for two T4 GPUs.
+- `STRATUM_PREFIX_BLOCKS` sets how many prompt blocks the router remembers per worker.
 - A limit on unfinished requests per worker, `STRATUM_MAX_IN_FLIGHT`.
 - `STRATUM_NODE_ID`, recorded with each logged decision.
 - The gateway registers its workers with the oracle.

@@ -1,0 +1,60 @@
+# Stratum architecture
+
+Stratum is an inference gateway for comparing routing strategies against the same serving workload. The gateway sends requests to Ollama-compatible workers. A local event log makes selected workers and recorded decision inputs available for inspection. The experiment code and benchmark harness support separate, controlled comparisons.
+
+## Request and event flow
+
+```mermaid
+flowchart LR
+    Client --> Gateway["Rust gateway"]
+    Gateway --> Router["Routing strategy"]
+    Oracle["Cache oracle"] --> Router
+    Router --> Worker["Inference worker"]
+    Router --> EventLog["redb routing events"]
+    EventLog --> Dump["Rust dump_events"]
+    Dump --> Observer["Go observer"]
+    Worker --> Gateway
+```
+
+1. **Ingress.** The Axum gateway accepts a chat completion request, applies service-class policy, and dispatches to the worker chosen by the router. In semantic mode the gateway reports dispatch outcomes to the worker registry. [Gateway source](crates/stratum-gateway/src/ingress.rs)
+2. **Decision.** Round-robin supplies a baseline. The semantic strategy excludes unavailable workers and scores eligible workers using available signals. The router supports affinity for session-prefixed keys. The HTTP gateway generates its own replay keys. It falls back to round-robin while the oracle has insufficient observations. The scored path can capture the cache-hit estimate, latency estimate, service-class affinity, cache pressure, and supporting observation count. [Router source](crates/stratum-router/src/semantic_router.rs)
+3. **Persistence.** The routing layer appends a serialized decision to redb with a logical timestamp. The observer uses the Rust reader to open the database and reads length-prefixed events from the reader's output. The Go decoder mirrors the supported event format. [Event log](crates/stratum-replay/src/event_log.rs) · [Observer decoder](services/causal-observer/internal/eventlog/decode.go)
+4. **Evaluation.** The Python harness defines scenarios and records inputs, timing, failures, and run metadata. The experiment engine contains sequential testing and effect estimation routines. The available workload results bound any claims about latency or improvement. [Benchmark harness](benchmarks/harness) · [Experiment code](services/experiment-engine)
+
+## Boundaries
+
+| Component | Evidence and limits |
+| --- | --- |
+| Worker dispatch | Local gateway and router code, worker registration and fallback. Use [the gateway runbook](docs/runbooks/gateway-dev-setup.md) to inspect a local run. |
+| Cache signals | Ollama uses a pressure proxy. Check the signal source, observation count, and fallback condition before interpreting a routing decision. [Forecasting decision](docs/adr/ADR-007-kv-pressure-prediction-horizon.md) · [Missing scrape behavior](docs/adr/ADR-010-fail-open-scrape-failure.md) |
+| Event inspection | Existing tests cover the log and payload decoder. Historical state reconstruction needs more than recorded worker selections. The tested deterministic property applies to repeating the same sequence with a fresh round-robin counter and identical worker ordering. [Replay test](crates/stratum-replay/tests/replay_determinism.rs) · [Scope](docs/SCOPE.md) |
+| Routing benchmark | The documented CPU comparison reached its stopping limit without detecting a latency benefit. Consult the workload, timing method, and limitations before reusing an aggregate. [Methodology and results](docs/SCOPE.md#phase-2-semanticrouter-routing-quality-benchmark-complete-honest-null-result) |
+| Backend internals | Custom Raft, NUMA scheduling, and backend-specific cache eviction experiments are design and follow-up topics. The runnable comparison uses the current gateway, router, and worker boundaries. [Deferred scope](docs/SCOPE.md#deferred-not-started) |
+
+## Failure boundaries and operating assumptions
+
+- The gateway listens on loopback. An OpenAI-style request becomes a flat prompt. Message roles are not preserved. The gateway sends a non-streaming generation request and returns a Stratum envelope.
+- A positive token limit is forwarded as `options.num_predict`. The default is 256. A completed response needs a string `response`, boolean `done` set to true and no worker error. An invalid completion returns 502 without learning a successful prompt outcome.
+- Three consecutive failures degrade a worker. A subsequent success clears that state. Ten failures make it unavailable and remove it from dispatch. There is no automatic probe to restore an excluded worker in the gateway binary.
+- The routing event is committed before dispatch. It records a choice, including choices followed by a failed generation. It cannot prove a completed inference. The gateway currently supplies zero for the ingress dependency.
+- The exporter reads a single ordered redb snapshot. The observer aggregates into worker and strategy maps while reading. Only accept a complete report after both the decoder and exporter succeed. See the [engineering review](docs/ENGINEERING_REVIEW.md) for measurements and open risks.
+
+## Verify a change
+
+Run the checks for the code boundary that changed. The [CI workflow](.github/workflows/ci.yml) lists the locked Rust commands and the Go and Python checks. The [security workflow](.github/workflows/security.yml) audits Rust, Go, and the Python environment separately. A passing benchmark, test run, and dependency scan answer different questions. Record the exact revision and workload in any published result, and retain failed or inconclusive runs with their conditions.
+
+For a routing change, test the scored decision and the fallback, then read the resulting log. For a performance claim, compare the same requests against a fixed baseline with the routing and warmup conditions declared in advance. Use [the project scope](docs/SCOPE.md) and [decision records](docs/adr) for existing constraints and trade-offs.
+
+### Reproduce snapshot coverage locally
+
+Run these PowerShell commands from the repository root with Rust and Go installed. The fixture uses deterministic oracle inputs and runs without an inference worker or oracle service.
+
+```powershell
+$log = Join-Path ([IO.Path]::GetTempPath()) ("stratum-oracle-" + [guid]::NewGuid() + ".redb")
+cargo run --manifest-path crates/Cargo.toml --locked -p stratum-router --example write_oracle_fixture -- $log
+Push-Location services/causal-observer
+go run ./cmd/observer -path $log -stratum-replay-dir ../../crates/stratum-replay -oracle-report
+Pop-Location
+```
+
+The expected output includes one complete snapshot, one absent snapshot, and zero partial snapshots. The log contains two ingress records in addition to two routing decisions. The coverage denominator includes only decoded routing decisions. Remove the temporary log after inspecting it.

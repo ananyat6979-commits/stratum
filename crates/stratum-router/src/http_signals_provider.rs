@@ -96,13 +96,14 @@ impl HttpSignalsProvider {
         let cache = Arc::new(RwLock::new(CachedSnapshot::empty()));
         let base_url = base_url.into();
 
-        let poll_cache = Arc::clone(&cache);
+        let poll_cache = Arc::downgrade(&cache);
         tokio::spawn(async move {
             let client = reqwest::Client::new();
             let signals_url = format!("{base_url}/signals");
 
-            loop {
-                match Self::fetch_once(&client, &signals_url).await {
+            // Do not retain the provider across a network wait or sleep.
+            while poll_cache.strong_count() > 0 {
+                match Self::fetch_once(&client, &signals_url, max_staleness).await {
                     Ok(snapshot) => {
                         let by_worker_id = snapshot
                             .workers
@@ -124,7 +125,10 @@ impl HttpSignalsProvider {
                             })
                             .collect();
 
-                        let mut guard = poll_cache.write().unwrap();
+                        let Some(cache) = poll_cache.upgrade() else {
+                            break;
+                        };
+                        let mut guard = cache.write().unwrap();
                         guard.by_worker_id = by_worker_id;
                         guard.last_refreshed = Instant::now();
                     }
@@ -154,11 +158,14 @@ impl HttpSignalsProvider {
     async fn fetch_once(
         client: &reqwest::Client,
         url: &str,
+        timeout: Duration,
     ) -> Result<SignalsSnapshotWire, reqwest::Error> {
         client
             .get(url)
+            .timeout(timeout)
             .send()
             .await?
+            .error_for_status()?
             .json::<SignalsSnapshotWire>()
             .await
     }
@@ -287,6 +294,18 @@ mod tests {
             result[0].signals.kv_pressure,
             RoutingSignals::neutral().kv_pressure
         );
+    }
+
+    #[tokio::test]
+    async fn poller_does_not_keep_a_discarded_cache_alive() {
+        let provider = HttpSignalsProvider::new(
+            "http://127.0.0.1:0",
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        );
+        let cache = Arc::downgrade(&provider.cache);
+        drop(provider);
+        assert!(cache.upgrade().is_none());
     }
 
     #[test]

@@ -1,42 +1,11 @@
-// Package eventlog decodes STRATUM's redb-backed event log
-// (crates/stratum-replay/src/event_log.rs) directly, in Go, without
-// going through Rust at all.
-//
-// WHY A HAND-WRITTEN DECODER, NOT A LIBRARY
-// ==============================================
-// The event log's on-disk values are bincode::serialize(&ReplayEvent)
-// bytes, see event_log.rs's own module doc comment: "bincode not
-// proto: the event log is an internal Rust-only artifact." No
-// well-established, widely-trusted Go implementation of Rust's
-// specific bincode encoding conventions exists that this project can
-// point to as canonical. Rather than depend on an unverified
-// third-party decoder for something this load-bearing, this package
-// implements bincode's DEFAULT encoding directly, matching exactly
-// what the `bincode` crate (as used, unconfigured, in event_log.rs
-// and router.rs) actually produces:
-//   - Fixed-width integers: little-endian, no padding.
-//   - String / Vec<T>: u64 little-endian length prefix, then the raw
-//     bytes (String) or that many serialized elements (Vec<T>).
-//   - Struct fields: serialized in declaration order, no field tags,
-//     no type markers, this means the decoder MUST match the exact
-//     field order of the Rust struct being decoded, verified against
-//     the real source (see decodeRoutingDecisionPayload's doc comment
-//     for the exact struct this matches).
-//
-// This package does NOT read redb's on-disk file format directly.
-// redb is accessed via a small companion Rust CLI
-// (cmd/dump_events/main.rs, in stratum-replay) that opens the real
-// database with the real, tested AppendOnlyEventLog::load_all() and
-// writes each event's raw bincode bytes to stdout, newline-delimited
-// with a length prefix, decoding redb's B-tree format independently
-// in Go would be a second, unverified implementation of something
-// crates/stratum-replay/src/event_log.rs already implements and tests
-// correctly. This package only has to trust bincode decoding, not
-// redb's storage format too.
+// Package eventlog decodes length-delimited Rust bincode records. The
+// dump_events binary reads redb and writes each frame without a delimiter
+// after the body. Integers use little-endian fixed widths, vector lengths
+// use u64, and struct fields follow declaration order without names.
 package eventlog
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -60,15 +29,15 @@ import (
 //	    pub payload: Vec<u8>,
 //	}
 type ReplayEvent struct {
-	LamportTs      uint64
-	EventID        [16]byte // u128, little-endian, as raw bytes, see readU128
-	DependencyIDs  [][16]byte
-	EmitterNodeID  string
-	Payload        []byte
+	LamportTs     uint64
+	EventID       [16]byte // u128, little-endian, as raw bytes, see readU128
+	DependencyIDs [][16]byte
+	EmitterNodeID string
+	Payload       []byte
 }
 
 type byteReader struct {
-	r   *bufio.Reader
+	r   io.Reader
 	err error
 }
 
@@ -171,10 +140,10 @@ func (br *byteReader) readString() string {
 }
 
 // DecodeReplayEvent decodes one bincode-encoded ReplayEvent from r.
-// Field order MUST match event_log.rs's ReplayEvent struct exactly 
+// Field order MUST match event_log.rs's ReplayEvent struct exactly
 // see this file's package doc comment.
 func DecodeReplayEvent(r io.Reader) (ReplayEvent, error) {
-	br := &byteReader{r: bufio.NewReader(r)}
+	br := &byteReader{r: r}
 
 	var event ReplayEvent
 	event.LamportTs = br.readU64()
@@ -205,27 +174,6 @@ func DecodeReplayEvent(r io.Reader) (ReplayEvent, error) {
 	return event, nil
 }
 
-// RoutingDecisionPayload mirrors crates/stratum-router/src/router.rs's
-// RoutingDecisionPayload struct EXACTLY, including field order
-// verified against the real source before writing this:
-//
-//	pub struct RoutingDecisionPayload {
-//	    pub replay_key: String,
-//	    pub selected_worker_id: String,
-//	    pub routing_score: f64,
-//	    pub strategy_name: String,
-//	    pub reason: String,
-//	}
-//
-// This is a distinct decode step from DecodeReplayEvent: a
-// ReplayEvent's Payload field is opaque bytes at the event-log layer
-// (see event_log.rs's own doc comment: "Opaque bytes to this layer"),
-// only meaningful once further decoded as a specific payload type.
-// Not every ReplayEvent in the log is necessarily a routing decision
-// callers should be prepared for DecodeRoutingDecisionPayload to
-// fail on payloads from a different, not-yet-supported event kind,
-// and treat that as "skip this event," not a fatal error for the
-// whole log.
 // RoutingDecisionPayload mirrors crates/stratum-router/src/router.rs's
 // RoutingDecisionPayload struct EXACTLY, including field order,
 // verified against the real source before writing this. The five
@@ -263,7 +211,21 @@ type RoutingDecisionPayload struct {
 // all five come from the same Option<OracleSnapshot>, so they are
 // always all-Some or all-None together, never a partial mix).
 func (p RoutingDecisionPayload) HasOracleSnapshot() bool {
-	return p.OracleCacheHitProb != nil
+	return p.OracleCacheHitProb != nil &&
+		p.OraclePredictedLatencyMs != nil &&
+		p.OracleSLAAffinity != nil &&
+		p.OracleKVPressure != nil &&
+		p.OracleNObservations != nil
+}
+
+// HasPartialOracleSnapshot reports when some but not all snapshot fields are present.
+func (p RoutingDecisionPayload) HasPartialOracleSnapshot() bool {
+	anyField := p.OracleCacheHitProb != nil ||
+		p.OraclePredictedLatencyMs != nil ||
+		p.OracleSLAAffinity != nil ||
+		p.OracleKVPressure != nil ||
+		p.OracleNObservations != nil
+	return anyField && !p.HasOracleSnapshot()
 }
 
 func (br *byteReader) readOptionTag() bool {
@@ -315,7 +277,7 @@ func (br *byteReader) readOptionalU64() *uint64 {
 }
 
 func DecodeRoutingDecisionPayload(payload []byte) (RoutingDecisionPayload, error) {
-	br := &byteReader{r: bufio.NewReader(newSliceReader(payload))}
+	br := &byteReader{r: bytes.NewReader(payload)}
 
 	var p RoutingDecisionPayload
 	p.ReplayKey = br.readString()
@@ -349,25 +311,4 @@ func DecodeRoutingDecisionPayload(payload []byte) (RoutingDecisionPayload, error
 func decodeFloat64(buf [8]byte) float64 {
 	bits := binary.LittleEndian.Uint64(buf[:])
 	return math.Float64frombits(bits)
-}
-
-// newSliceReader avoids pulling in bytes.NewReader's slightly
-// different io.Reader semantics inconsistency risk; a tiny local
-// wrapper keeps this package's only import surface explicit.
-func newSliceReader(b []byte) io.Reader {
-	return &sliceReader{data: b}
-}
-
-type sliceReader struct {
-	data []byte
-	pos  int
-}
-
-func (s *sliceReader) Read(p []byte) (int, error) {
-	if s.pos >= len(s.data) {
-		return 0, io.EOF
-	}
-	n := copy(p, s.data[s.pos:])
-	s.pos += n
-	return n, nil
 }

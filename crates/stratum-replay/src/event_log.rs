@@ -1,8 +1,7 @@
 //! Append-only event log backed by redb.
 //!
-//! Every routing decision, request ingress, and inference response is
-//! written to this log as a [`ReplayEvent`]. The replay engine reads
-//! the log to reconstruct historical routing decisions deterministically.
+//! Routing decisions and their optional ingress dependencies are stored
+//! as replay events. Worker responses are not persisted by the gateway.
 //!
 //! # Storage Design
 //! redb was chosen over lmdb for the following reasons:
@@ -63,6 +62,7 @@ pub enum EventLogError {
     RedbCommit(Box<redb::CommitError>),
     RedbStorage(Box<redb::StorageError>),
     Serialization(String),
+    Output(std::io::Error),
     NonMonotonicTimestamp { attempted: u64, last_written: u64 },
     LogNotFound(String),
 }
@@ -191,17 +191,32 @@ impl AppendOnlyEventLog {
             ));
         }
 
-        let db = Database::create(path.as_ref())?;
+        let db = if create_if_missing {
+            let db = Database::create(path.as_ref())?;
+            let write_txn = db.begin_write()?;
+            write_txn.open_table(EVENTS)?;
+            write_txn.commit()?;
+            db
+        } else {
+            // Opening a log for inspection must not initialize a missing table.
+            Database::open(path.as_ref())?
+        };
 
-        // Ensure the table exists
-        let write_txn = db.begin_write()?;
-        write_txn.open_table(EVENTS)?;
-        write_txn.commit()?;
+        // The last ordered key is sufficient, even for sparse timestamps.
+        let read_txn = db.begin_read()?;
+        let table = read_txn.open_table(EVENTS)?;
+        let last_ts = table.last()?.map(|(key, _)| key.value().0);
+        let clock = LogicalClock::new(node_id);
+        if let Some(last) = last_ts {
+            if last != u64::MAX {
+                clock.update(last);
+            }
+        }
 
         Ok(Self {
             db: Arc::new(db),
-            last_written_ts: Arc::new(Mutex::new(None)),
-            clock: LogicalClock::new(node_id),
+            last_written_ts: Arc::new(Mutex::new(last_ts)),
+            clock,
         })
     }
 
@@ -247,16 +262,28 @@ impl AppendOnlyEventLog {
 
     /// Load all events in Lamport timestamp order.
     pub fn load_all(&self) -> Result<Vec<ReplayEvent>, EventLogError> {
+        let mut events = Vec::new();
+        self.visit_events(|event, _| {
+            events.push(event);
+            Ok(())
+        })?;
+        Ok(events)
+    }
+
+    /// Visit one validated event at a time in a single ordered read snapshot.
+    /// The original encoding is borrowed only for the duration of the callback.
+    pub fn visit_events(
+        &self,
+        mut visit: impl FnMut(ReplayEvent, &[u8]) -> std::io::Result<()>,
+    ) -> Result<(), EventLogError> {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(EVENTS)?;
-
-        let mut events = Vec::new();
         for result in table.iter()? {
-            let (_key, value) = result?;
-            let event: ReplayEvent = deserialize(value.value())?;
-            events.push(event);
+            let (_, value) = result?;
+            let bytes = value.value();
+            visit(deserialize(bytes)?, bytes).map_err(EventLogError::Output)?;
         }
-        Ok(events)
+        Ok(())
     }
 
     /// Load events in the Lamport timestamp range [start_ts, end_ts]
@@ -502,6 +529,53 @@ mod tests {
         assert!(!path.exists());
         let log = AppendOnlyEventLog::open(&path, "node-0").unwrap();
         assert!(log.is_empty().unwrap());
+    }
+
+    #[test]
+    fn visitor_preserves_encoded_order_and_stops_on_output_failure() {
+        let path = temp_log_path();
+        let log = AppendOnlyEventLog::open(&path, "writer").unwrap();
+        for id in 1..=3 {
+            log.append(id, vec![], vec![1, 2, 3]).unwrap();
+        }
+        let mut ids = Vec::new();
+        let result = log.visit_events(|event, bytes| {
+            ids.push(event.event_id);
+            assert_eq!(bytes, serialize(&event).unwrap());
+            if ids.len() == 2 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(EventLogError::Output(_))));
+        assert_eq!(ids, vec![1, 2]);
+        drop(log);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reopening_resumes_after_the_last_stored_timestamp() {
+        let path = temp_log_path();
+        {
+            let log = AppendOnlyEventLog::open(&path, "first").unwrap();
+            log.append(7, vec![], b"first".to_vec()).unwrap();
+            log.clock.update(40);
+            log.append(8, vec![7], b"second".to_vec()).unwrap();
+        }
+        {
+            let log = AppendOnlyEventLog::open(&path, "second").unwrap();
+            let event = log.append(7, vec![8], b"third".to_vec()).unwrap();
+            assert_eq!(event.lamport_ts, 42);
+        }
+        {
+            let log = AppendOnlyEventLog::open_existing(&path, "third").unwrap();
+            let event = log.append(9, vec![], vec![]).unwrap();
+            assert_eq!(event.lamport_ts, 43);
+            let events = log.load_all().unwrap();
+            assert_eq!(events.len(), 4);
+            assert_eq!(events[0].payload, b"first");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

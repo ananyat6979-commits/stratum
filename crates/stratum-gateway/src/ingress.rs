@@ -262,6 +262,15 @@ fn extract_auth_header(headers: &HeaderMap) -> Option<&str> {
     headers.get("authorization")?.to_str().ok()
 }
 
+/// Whether a non-success worker status is evidence against the worker.
+/// Other 4xx replies, such as 404 for an unknown model, describe the client's
+/// request. Counting them would let one client exclude a healthy worker.
+fn is_worker_fault(status: StatusCode) -> bool {
+    status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+}
+
 /// POST /v1/chat/completions
 ///
 /// # Cancellation safety
@@ -481,8 +490,10 @@ async fn handle_chat_completions(
         }
         Ok(worker_response) => {
             let status = worker_response.status();
-            if let Some(registry) = &state.worker_registry {
-                registry.record_failure(&routing_decision.worker.worker_id);
+            if is_worker_fault(status) {
+                if let Some(registry) = &state.worker_registry {
+                    registry.record_failure(&routing_decision.worker.worker_id);
+                }
             }
             tracing::warn!(
                 stratum.replay_key = %inference_request.replay_key,
@@ -926,6 +937,57 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
         assert!(state.event_log.is_empty().unwrap());
+    }
+
+    #[tokio::test]
+    async fn client_errors_leave_worker_healthy_while_server_errors_degrade_it() {
+        use stratum_router::worker_registry::WorkerHealth;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local worker fixture");
+        let address = listener.local_addr().expect("worker fixture address");
+        let worker_app = Router::new().route(
+            "/api/generate",
+            post(|Json(request): Json<serde_json::Value>| async move {
+                if request["model"] == "missing" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(listener, worker_app).await });
+        let log_path = std::env::temp_dir().join(format!(
+            "stratum-gateway-client-error-{}.redb",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::with_semantic_router(
+            "test-node",
+            &log_path,
+            vec![WorkerSpec::new("worker-0", format!("http://{address}"))],
+            "http://127.0.0.1:0",
+        );
+        let registry = state.worker_registry.as_ref().expect("worker registry");
+
+        for (model, requests, expected) in [
+            ("missing", 20, WorkerHealth::Healthy),
+            ("broken", 3, WorkerHealth::Degraded),
+        ] {
+            let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+            for _ in 0..requests {
+                let response = build_router(state.clone())
+                    .oneshot(json_request(&body.to_string(), None))
+                    .await
+                    .expect("gateway response");
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            }
+            assert_eq!(registry.health("worker-0"), Some(expected), "{model}");
+        }
+
+        worker.abort();
+        drop(state);
+        std::fs::remove_file(log_path).expect("remove temporary fixture log");
     }
 
     #[tokio::test]

@@ -33,8 +33,9 @@ removal list and reasoning.
 ## What replay establishes
 
 Round-robin maintains a counter. A fresh router reproduces worker choices when
-the initial counter, worker order and request sequence match. Concurrent
-requests can reach the log in a different order from their routing calls.
+the initial counter, worker order and request sequence match. Each choice is
+made while holding the log's write lock, so log order is routing order even
+under concurrent requests.
 An arbitrary slice of a live log cannot establish that initial state.
 
 The current routing payload records the replay key, selected worker, score,

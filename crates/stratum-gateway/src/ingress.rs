@@ -401,10 +401,35 @@ async fn handle_chat_completions(
 
     match dispatch_result {
         Ok(worker_response) if worker_response.status().is_success() => {
-            let worker_body: serde_json::Value = worker_response
-                .json()
-                .await
-                .unwrap_or_else(|_| json!({"error": "worker returned non-JSON response"}));
+            // Only completed non-streaming generations contribute positive feedback.
+            let worker_body = match worker_response.json::<serde_json::Value>().await {
+                Ok(body)
+                    if body["done"] == true
+                        && body["response"].is_string()
+                        && body["error"].is_null() =>
+                {
+                    body
+                }
+                _ => {
+                    if let Some(registry) = &state.worker_registry {
+                        registry.record_failure(&routing_decision.worker.worker_id);
+                    }
+                    tracing::warn!(
+                        stratum.replay_key = %inference_request.replay_key,
+                        stratum.routed_to_worker = %routing_decision.worker.worker_id,
+                        "worker did not return a completed generation"
+                    );
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "error": "worker did not return a completed generation",
+                            "replay_key": inference_request.replay_key,
+                            "routed_to_worker": routing_decision.worker.worker_id,
+                        })),
+                    )
+                        .into_response();
+                }
+            };
 
             // Two outcome-recording calls, both only meaningful on the
             // success path and both no-ops (or absent) on the paths that
@@ -874,5 +899,66 @@ mod tests {
         let response = app.oneshot(json_request(body, None)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn invalid_worker_replies_degrade_worker_until_a_valid_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use stratum_router::worker_registry::WorkerHealth;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local worker fixture");
+        let address = listener.local_addr().expect("worker fixture address");
+        let reply_number = Arc::new(AtomicUsize::new(0));
+        let worker_app = Router::new().route(
+            "/api/generate",
+            post(move || {
+                let reply = reply_number.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    match reply {
+                        0 => "invalid response",
+                        1 => r#"{"error":"worker did not complete"}"#,
+                        2 => r#"{"response":"partial","done":false}"#,
+                        _ => r#"{"response":"hello","done":true}"#,
+                    }
+                }
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(listener, worker_app).await });
+
+        let log_path = std::env::temp_dir().join(format!(
+            "stratum-gateway-invalid-reply-{}.redb",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::with_semantic_router(
+            "test-node",
+            &log_path,
+            vec![WorkerSpec::new("worker-0", format!("http://{address}"))],
+            "http://127.0.0.1:0",
+        );
+        let registry = state.worker_registry.as_ref().expect("worker registry");
+        let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
+
+        for _ in 0..3 {
+            let result = build_router(state.clone())
+                .oneshot(json_request(body, None))
+                .await
+                .expect("gateway response");
+            assert_eq!(result.status(), StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Degraded));
+
+        let result = build_router(state.clone())
+            .oneshot(json_request(body, None))
+            .await
+            .expect("gateway response");
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Healthy));
+
+        worker.abort();
+        let _ = worker.await;
+        drop(state);
+        std::fs::remove_file(log_path).expect("remove temporary fixture log");
     }
 }

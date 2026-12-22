@@ -156,6 +156,15 @@ pub fn select_best_worker(
     signals: &[RoutingSignals],
     weights: &ScoreWeights,
 ) -> Option<usize> {
+    select_best_with_score(workers, signals, weights).map(|(index, _)| index)
+}
+
+/// Return the score used for selection so the caller can log it directly.
+pub(crate) fn select_best_with_score(
+    workers: &[WorkerSpec],
+    signals: &[RoutingSignals],
+    weights: &ScoreWeights,
+) -> Option<(usize, f64)> {
     assert_eq!(
         workers.len(),
         signals.len(),
@@ -183,7 +192,7 @@ pub fn select_best_worker(
         }
     }
 
-    Some(best_idx)
+    Some((best_idx, best_score))
 }
 
 #[cfg(test)]
@@ -192,6 +201,19 @@ mod tests {
 
     fn test_worker(i: u32) -> WorkerSpec {
         WorkerSpec::new(format!("worker-{i}"), format!("127.0.0.1:{}", 11434 + i))
+    }
+
+    #[test]
+    fn selection_returns_the_normalized_winning_score_and_first_tie() {
+        let workers = [test_worker(0), test_worker(1), test_worker(2)];
+        let mut signals = [RoutingSignals::neutral(); 3];
+        signals[0].predicted_latency_ms = 40.0;
+        signals[1].predicted_latency_ms = 10.0;
+        signals[2].predicted_latency_ms = 10.0;
+        let weights = ScoreWeights::new(0.0, 1.0, 0.0, 0.0);
+        let winner = select_best_with_score(&workers, &signals, &weights);
+        assert_eq!(winner, Some((1, 0.75)));
+        assert_eq!(select_best_worker(&workers, &signals, &weights), Some(1));
     }
 
     #[test]

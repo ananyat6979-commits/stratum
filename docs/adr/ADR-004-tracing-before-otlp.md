@@ -95,3 +95,11 @@ startup.
 Add the OTLP exporter when Docker or Oracle Cloud free tier is
 available and Jaeger can run. The switch is additive, no existing
 code needs to change, only `Cargo.toml` and `init_telemetry()`.
+
+## Update, 2026-12-22
+
+The trigger is met: the system in `system/` runs a collector. The exporter is
+an extra subscriber layer, active only when `OTEL_EXPORTER_OTLP_ENDPOINT` is
+set. JSON logs on stdout are unchanged. The switch needed more than a
+dependency: the gateway also had to read and pass on the `traceparent` header,
+or each service would have shown a separate trace.

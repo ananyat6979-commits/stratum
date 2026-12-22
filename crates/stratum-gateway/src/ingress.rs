@@ -9,8 +9,7 @@
 //!    which internally calls `sla::assign_sla_class`)
 //! 5. Check the rate limiter for that SLA class, reject with 429 if exhausted
 //! 6. Build the `InferenceRequest` proto (signs `replay_key` from raw bytes)
-//! 7. Return a stub response, there is no router/worker yet to forward to.
-//!    Phase 2 replaces step 7 with an actual gRPC call to `stratum-router`.
+//! 7. Choose a worker, commit the decision to the event log and dispatch
 //!
 //! # Why raw bytes are read manually, not via Axum's `Json<T>` extractor
 //! `Json<T>` parses and discards the raw bytes in one step. ADR-003 requires
@@ -23,11 +22,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Json};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::json;
+use tracing::Instrument;
 
 use stratum_replay::event_log::AppendOnlyEventLog;
 use stratum_router::backpressure::{BackpressureController, RouterSlaClass};
@@ -39,11 +39,13 @@ use stratum_router::router::{
 use stratum_router::semantic_router::SemanticRouter;
 use stratum_router::worker_registry::{InFlightGuard, WorkerRegistry};
 
+use crate::metrics::{DispatchTimer, Metrics, RequestTimer};
 use crate::proto::{
     to_inference_request, to_openai_completion, to_worker_payload, OpenAiCompatRequest,
 };
 use crate::rate_limit::RateLimiter;
 use crate::sla::{assign_sla_class, SlaClass};
+use crate::telemetry;
 
 /// How often unavailable workers are probed for recovery.
 const RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -135,6 +137,7 @@ pub struct AppState {
     /// Arc-wrapped, so cloning is cheap) rather than built per-request,
     /// which would discard connection pooling on every call.
     pub worker_client: reqwest::Client,
+    pub metrics: Arc<Metrics>,
 }
 
 impl AppState {
@@ -183,6 +186,7 @@ impl AppState {
             max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
             dispatch_turn: Arc::default(),
             worker_client,
+            metrics: Arc::default(),
         }
     }
 
@@ -283,6 +287,7 @@ impl AppState {
             max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
             dispatch_turn: Arc::default(),
             worker_client,
+            metrics: Arc::default(),
         }
     }
 
@@ -322,6 +327,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/health", get(|| async { "ok" }))
+        .route("/metrics", get(render_metrics))
         .with_state(state)
 }
 
@@ -408,7 +414,97 @@ fn select_worker(
     Ok((decision, in_flight))
 }
 
-/// POST /v1/chat/completions
+/// Why a worker call produced no completed generation.
+#[derive(Debug)]
+enum DispatchError {
+    Unreachable(reqwest::Error),
+    Status(StatusCode),
+    /// The worker answered with success but without a finished generation.
+    Incomplete,
+}
+
+impl DispatchError {
+    /// Whether the failure is evidence against the worker's health.
+    fn is_worker_fault(&self) -> bool {
+        match self {
+            Self::Status(status) => is_worker_fault(*status),
+            Self::Unreachable(_) | Self::Incomplete => true,
+        }
+    }
+
+    /// Stable name for metrics.
+    fn outcome(&self) -> &'static str {
+        match self {
+            Self::Unreachable(_) => "unreachable",
+            Self::Status(_) => "error_status",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(e) => write!(f, "worker unreachable: {e}"),
+            Self::Status(status) => write!(f, "worker returned status {status}"),
+            Self::Incomplete => f.write_str("worker did not return a completed generation"),
+        }
+    }
+}
+
+/// Send one generation to a worker. Success means the worker says it is done.
+async fn generate(
+    client: &reqwest::Client,
+    worker: &WorkerSpec,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, DispatchError> {
+    let mut trace_headers = HeaderMap::new();
+    telemetry::inject_trace_context(&mut trace_headers);
+    let reply = client
+        .post(format!("{}/api/generate", worker.address))
+        .headers(trace_headers)
+        .json(payload)
+        .send()
+        .await
+        .map_err(DispatchError::Unreachable)?;
+    if !reply.status().is_success() {
+        return Err(DispatchError::Status(reply.status()));
+    }
+    match reply.json::<serde_json::Value>().await {
+        Ok(body)
+            if body["done"] == true && body["response"].is_string() && body["error"].is_null() =>
+        {
+            Ok(body)
+        }
+        _ => Err(DispatchError::Incomplete),
+    }
+}
+
+/// POST /v1/chat/completions, with one trace span and one set of metrics per
+/// request whatever its result.
+async fn handle_chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let span = tracing::info_span!(
+        "chat_completions",
+        otel.kind = "server",
+        http.response.status_code = tracing::field::Empty,
+        stratum.replay_key = tracing::field::Empty,
+    );
+    telemetry::continue_trace(&span, &headers);
+    let timer = RequestTimer::start(&state.metrics);
+    let mut worker_time = Duration::ZERO;
+    let response = complete_chat(&state, &headers, &body, &mut worker_time)
+        .instrument(span.clone())
+        .await;
+    span.record("http.response.status_code", response.status().as_u16());
+    timer.finish(response.status().as_str(), worker_time);
+    response
+}
+
+/// Run one request through the pipeline described at the top of this module.
 ///
 /// # Cancellation safety
 /// This handler performs no partial side effects before its first `await`
@@ -418,12 +514,13 @@ fn select_worker(
 /// succeeds but before the response is sent, the consumed token is not
 /// returned (consistent with `RateLimiter::check`'s documented contract:
 /// rate limiting must be conservative under cancellation).
-async fn handle_chat_completions(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> impl IntoResponse {
-    let parsed: OpenAiCompatRequest = match serde_json::from_slice(&body) {
+async fn complete_chat(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Bytes,
+    worker_time: &mut Duration,
+) -> Response {
+    let parsed: OpenAiCompatRequest = match serde_json::from_slice(body) {
         Ok(req) => req,
         Err(e) => {
             return (
@@ -442,7 +539,7 @@ async fn handle_chat_completions(
             .into_response();
     }
 
-    let auth_header = extract_auth_header(&headers);
+    let auth_header = extract_auth_header(headers);
 
     // SLA class is assigned twice in this function's call graph: once here
     // (to decide rate limiting) and once inside to_inference_request (to
@@ -484,8 +581,9 @@ async fn handle_chat_completions(
     }
 
     let inference_request =
-        to_inference_request(&body, &parsed, auth_header, now_ns(), &state.node_id);
+        to_inference_request(body, &parsed, auth_header, now_ns(), &state.node_id);
 
+    tracing::Span::current().record("stratum.replay_key", &inference_request.replay_key);
     tracing::info!(
         stratum.replay_key = %inference_request.replay_key,
         stratum.sla_class = %sla_class.as_str(),
@@ -506,7 +604,9 @@ async fn handle_chat_completions(
         let state = state.clone();
         let replay_key = inference_request.replay_key.clone();
         let prompt = prompt_text.clone();
-        tokio::task::spawn_blocking(move || select_worker(&state, &replay_key, &prompt)).await
+        tokio::task::spawn_blocking(move || select_worker(&state, &replay_key, &prompt))
+            .instrument(tracing::info_span!("route_and_log"))
+            .await
     };
     let (routing_decision, _in_flight) = match selection.expect("worker selection must not panic") {
         Ok(selected) => selected,
@@ -530,74 +630,34 @@ async fn handle_chat_completions(
         }
     };
 
-    // Dispatch to the routed worker. Forwards the already-parsed request
-    // as an Ollama-compatible /api/generate call. Worker unreachability
-    // (connection refused, timeout, non-2xx) is a real, expected failure
-    // mode in dev, no assumption here that a worker is actually running.
-    let worker_url = format!("{}/api/generate", routing_decision.worker.address);
-    let worker_payload = to_worker_payload(&parsed);
-
-    let dispatch_result = state
-        .worker_client
-        .post(&worker_url)
-        .json(&worker_payload)
-        .send()
+    // Worker failures are an expected mode here. They become a 502 that names
+    // the worker, never a fake success.
+    let worker = &routing_decision.worker;
+    let timer = DispatchTimer::start(&state.metrics, &worker.worker_id);
+    let result = generate(&state.worker_client, worker, &to_worker_payload(&parsed))
+        .instrument(tracing::info_span!(
+            "worker_generate",
+            otel.kind = "client",
+            stratum.routed_to_worker = %worker.worker_id,
+        ))
         .await;
+    *worker_time += timer.finish(
+        result
+            .as_ref()
+            .map_or_else(|e| e.outcome(), |_| "completed"),
+    );
 
-    match dispatch_result {
-        Ok(worker_response) if worker_response.status().is_success() => {
-            // Only completed non-streaming generations contribute positive feedback.
-            let worker_body = match worker_response.json::<serde_json::Value>().await {
-                Ok(body)
-                    if body["done"] == true
-                        && body["response"].is_string()
-                        && body["error"].is_null() =>
-                {
-                    body
-                }
-                _ => {
-                    if let Some(registry) = &state.worker_registry {
-                        registry.record_failure(&routing_decision.worker.worker_id);
-                    }
-                    tracing::warn!(
-                        stratum.replay_key = %inference_request.replay_key,
-                        stratum.routed_to_worker = %routing_decision.worker.worker_id,
-                        "worker did not return a completed generation"
-                    );
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({
-                            "error": "worker did not return a completed generation",
-                            "replay_key": inference_request.replay_key,
-                            "routed_to_worker": routing_decision.worker.worker_id,
-                        })),
-                    )
-                        .into_response();
-                }
-            };
-
-            // Two outcome-recording calls, both only meaningful on the
-            // success path and both no-ops (or absent) on the paths that
-            // predate this integration:
-            //
-            // - router.record_outcome(): populates SemanticRouter's
-            //   cache-hit index for this (worker, prompt) pair. A no-op
-            //   for RoundRobinRouter via the trait's default method,
-            //   see RouterStrategy::record_outcome's doc comment.
-            // - worker_registry.record_success(): resets the worker's
-            //   consecutive-failure counter, restoring Degraded -> Healthy
-            //   if applicable. Only present when worker_registry is Some,
-            //   i.e. only for AppState::with_semantic_router.
-            state
-                .router
-                .record_outcome(&routing_decision.worker.worker_id, prompt_text);
+    match result {
+        Ok(worker_body) => {
+            // Only a completed generation teaches the router that this worker
+            // holds the prompt, or shows that the worker is healthy.
+            state.router.record_outcome(&worker.worker_id, prompt_text);
             if let Some(registry) = &state.worker_registry {
-                registry.record_success(&routing_decision.worker.worker_id);
+                registry.record_success(&worker.worker_id);
             }
-
             tracing::info!(
                 stratum.replay_key = %inference_request.replay_key,
-                stratum.routed_to_worker = %routing_decision.worker.worker_id,
+                stratum.routed_to_worker = %worker.worker_id,
                 "request dispatched successfully"
             );
 
@@ -606,61 +666,44 @@ async fn handle_chat_completions(
                 to_openai_completion(&inference_request.replay_key, &parsed.model, &worker_body);
             reply["replay_key"] = json!(inference_request.replay_key);
             reply["sla_class"] = json!(sla_class.as_str());
-            reply["routed_to_worker"] = json!(routing_decision.worker.worker_id);
+            reply["routed_to_worker"] = json!(worker.worker_id);
             reply["routing_score"] = json!(routing_decision.score);
             reply["routing_reason"] = json!(routing_decision.reason);
             reply["status"] = json!("dispatched");
             reply["worker_response"] = worker_body;
-
             (StatusCode::OK, Json(reply)).into_response()
         }
-        Ok(worker_response) => {
-            let status = worker_response.status();
-            if is_worker_fault(status) {
+        Err(e) => {
+            if e.is_worker_fault() {
                 if let Some(registry) = &state.worker_registry {
-                    registry.record_failure(&routing_decision.worker.worker_id);
+                    registry.record_failure(&worker.worker_id);
                 }
             }
             tracing::warn!(
                 stratum.replay_key = %inference_request.replay_key,
-                stratum.routed_to_worker = %routing_decision.worker.worker_id,
-                worker_status = %status,
-                "worker returned non-success status"
-            );
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "error": format!("worker returned status {status}"),
-                    "replay_key": inference_request.replay_key,
-                    "routed_to_worker": routing_decision.worker.worker_id,
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            // Expected in dev: no worker running at routing_decision.worker.address.
-            // Not a bug, a real, honest failure mode being surfaced correctly
-            // rather than papered over with a fake success response.
-            if let Some(registry) = &state.worker_registry {
-                registry.record_failure(&routing_decision.worker.worker_id);
-            }
-            tracing::warn!(
-                stratum.replay_key = %inference_request.replay_key,
-                stratum.routed_to_worker = %routing_decision.worker.worker_id,
+                stratum.routed_to_worker = %worker.worker_id,
                 error = %e,
                 "worker dispatch failed"
             );
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
-                    "error": format!("worker unreachable: {e}"),
+                    "error": e.to_string(),
                     "replay_key": inference_request.replay_key,
-                    "routed_to_worker": routing_decision.worker.worker_id,
+                    "routed_to_worker": worker.worker_id,
                 })),
             )
                 .into_response()
         }
     }
+}
+
+/// GET /metrics
+async fn render_metrics(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)],
+        state.metrics.render(state.worker_registry.as_deref()),
+    )
 }
 
 #[cfg(test)]

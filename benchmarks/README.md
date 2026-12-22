@@ -75,6 +75,20 @@ python runner.py run `
     --output ..\results\
 ```
 
+### Recorded commit IDs
+
+Author details were corrected across the history on 2026-12-22, which gave
+later commits new IDs. File contents did not change. Recorded results keep
+their original `git_sha`. Use this table to find the matching commit. IDs
+not listed are unchanged.
+
+| Recorded | Current |
+|----------|---------|
+| `91b0715` | `0cd5138` |
+| `e72b5e2` | `e204874` |
+| `eb1e0e3` | `613cbda` |
+| `f04bbea` | `8a3b66b` |
+
 ## Benchmark Phases
 
 | Phase | Benchmark | Compares |

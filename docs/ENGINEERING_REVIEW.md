@@ -6,7 +6,7 @@ Stratum lets an operator compare two ways to route generation requests and inspe
 
 ## How to read the evidence
 
-This review starts at [38ae40b](https://github.com/ananyat6979-commits/stratum/tree/38ae40b5d75c6be9457175c93ddd6626ab00291c). Source links below point to the revised implementation. A loopback worker and deterministic oracle signals exercise the request and storage contracts. Those fixtures do not run a language model. The CPU experiment predates these fixes. Its checkpoint is the source for the historical figures.
+This review starts at [f254d01](https://github.com/ananyat6979-commits/stratum/tree/f254d0117b90967b70e69219aa40821c81c1c000). Source links below point to the revised implementation. A loopback worker and deterministic oracle signals exercise the request and storage contracts. Those fixtures do not run a language model. The CPU experiment predates these fixes. Its checkpoint is the source for the historical figures.
 
 ## Findings and fixes
 
@@ -24,11 +24,11 @@ This review starts at [38ae40b](https://github.com/ananyat6979-commits/stratum/t
 
 ### Verification record
 
-At [551e24b](https://github.com/ananyat6979-commits/stratum/tree/551e24b87d6d2dc261eb44901b250bbcbb6dc2e6), the [Rust job](https://github.com/ananyat6979-commits/stratum/actions/runs/51043997714/job/157599010521) passed 156 unit and integration tests plus two distinct doctests. The [oracle suite](https://github.com/ananyat6979-commits/stratum/actions/runs/51043997714/job/157599009956) passed 49 tests and the [experiment suite](https://github.com/ananyat6979-commits/stratum/actions/runs/51043997714/job/157599010696) passed 55. The [Go job](https://github.com/ananyat6979-commits/stratum/actions/runs/51043997714/job/157599010608) passed its build, vet, package tests and Rust fixture. The separate Protobuf job hit an anonymous download rate limit during setup. The workflow now uses a read-only job token for [Buf setup](https://github.com/bufbuild/buf-setup-action/blob/v1/action.yml). Check [current runs](https://github.com/ananyat6979-commits/stratum/actions) for the complete status.
+At [d6f5821](https://github.com/ananyat6979-commits/stratum/tree/d6f582162eb4e97701166de7be90df835eca4286), the [Rust job](https://github.com/ananyat6979-commits/stratum/actions/runs/51043997714/job/157599010521) passed 156 unit and integration tests plus two distinct doctests. The [oracle suite](https://github.com/ananyat6979-commits/stratum/actions/runs/51043997714/job/157599009956) passed 49 tests and the [experiment suite](https://github.com/ananyat6979-commits/stratum/actions/runs/51043997714/job/157599010696) passed 55. The [Go job](https://github.com/ananyat6979-commits/stratum/actions/runs/51043997714/job/157599010608) passed its build, vet, package tests and Rust fixture. The separate Protobuf job hit an anonymous download rate limit during setup. The workflow now uses a read-only job token for [Buf setup](https://github.com/bufbuild/buf-setup-action/blob/v1/action.yml). Check [current runs](https://github.com/ananyat6979-commits/stratum/actions) for the complete status.
 
 ## Replay performance
 
-The comparison runs [BenchmarkReport](../services/causal-observer/cmd/observer/main_test.go) on 10,000 identical 126-byte frames, one worker and one strategy. It checks both the worker count and the absent-snapshot count. The input is prepared outside the timed loop. The baseline uses the buffered reader and decoder at [f0a23b4](https://github.com/ananyat6979-commits/stratum/tree/f0a23b46a35b812d5185e7d76737b54d6b8f84ef), with the same fixture and the original decode-then-summarize calls. The revised path uses [32716da](https://github.com/ananyat6979-commits/stratum/tree/32716daf12a545a7f7204e61587540a279d441bd).
+The comparison runs [BenchmarkReport](../services/causal-observer/cmd/observer/main_test.go) on 10,000 identical 126-byte frames, one worker and one strategy. It checks both the worker count and the absent-snapshot count. The input is prepared outside the timed loop. The baseline uses the buffered reader and decoder at [476cb6b](https://github.com/ananyat6979-commits/stratum/tree/476cb6ba51bead35789352afdc72456654834410), with the same fixture and the original decode-then-summarize calls. The revised path uses [e59c918](https://github.com/ananyat6979-commits/stratum/tree/e59c918560ed62fe52cfa535ab2e15c251d2732a).
 
 From `services/causal-observer`, using Go 1.26.3 on Windows amd64, Intel Core i5-8250U, one Go scheduler processor, five samples with five reports per sample.
 

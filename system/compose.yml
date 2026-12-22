@@ -1,0 +1,164 @@
+# DocMind answering questions through Stratum, with two model servers.
+#
+#   docker compose -f system/compose.yml up --build --wait
+#
+# Everything listens on loopback only. The keys and passwords below are public
+# defaults for a local demonstration. Never expose this file's ports.
+
+name: stratum-docmind
+
+x-docmind: &docmind
+  image: ${DOCMIND_IMAGE:-docmind:system}
+  build:
+    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#4e5b526edaf29a7260cbfbdab5e0a310b55f6304}
+
+x-worker: &worker
+  image: ollama/ollama:0.40.25
+  environment: &worker-environment
+    OLLAMA_MODELS: /models
+    # A question plus five passages does not fit the 4096 token default safely.
+    OLLAMA_CONTEXT_LENGTH: 8192
+    OLLAMA_NUM_PARALLEL: ${WORKER_SLOTS:-2}
+    OLLAMA_KEEP_ALIVE: "-1"
+  volumes: [models:/models]
+  restart: unless-stopped
+  depends_on:
+    model: {condition: service_completed_successfully}
+  healthcheck:
+    test: [CMD, ollama, list]
+    interval: 5s
+    timeout: 5s
+    retries: 20
+
+services:
+  model:
+    image: ollama/ollama:0.40.25
+    environment:
+      OLLAMA_MODELS: /models
+      MODEL: ${MODEL:-qwen2.5:0.5b}
+    volumes: [models:/models]
+    entrypoint: [sh, -c]
+    command:
+      - |
+        ollama serve & until ollama list > /dev/null 2>&1; do sleep 1; done
+        ollama show "$$MODEL" > /dev/null 2>&1 || ollama pull "$$MODEL"
+
+  worker-0:
+    <<: *worker
+    ports: ["127.0.0.1:9000:11434"]
+
+  worker-1:
+    <<: *worker
+    ports: ["127.0.0.1:9001:11434"]
+
+  gateway:
+    image: stratum-gateway:system
+    build:
+      context: ..
+      dockerfile: system/gateway.Dockerfile
+    environment:
+      STRATUM_BIND_ADDRESS: 0.0.0.0
+      STRATUM_WORKER_0_URL: http://worker-0:11434
+      STRATUM_WORKER_1_URL: http://worker-1:11434
+      STRATUM_EVENT_LOG_PATH: /data/events.redb
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4318
+      RUST_LOG: ${GATEWAY_LOG:-warn,stratum_gateway=info}
+    volumes: [gateway-data:/data]
+    ports: ["127.0.0.1:8080:8080"]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, /usr/local/bin/stratum-gateway, healthcheck]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17-trixie
+    environment:
+      POSTGRES_DB: docmind
+      POSTGRES_PASSWORD: local-admin-password
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres -d docmind]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  migrate:
+    <<: *docmind
+    command: [python, scripts/migrate_postgres.py, --tenant, demo]
+    environment:
+      DOCMIND_MIGRATION_DSN: postgresql://postgres:local-admin-password@postgres:5432/docmind
+      DOCMIND_DB_PASSWORD: local-runtime-password-only
+      DOCMIND_HOME: /tmp/docmind
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  api:
+    <<: *docmind
+    command: [python, -m, docmind.api.server, --host, 0.0.0.0, --port, "8000", --workers, "2"]
+    environment:
+      DOCMIND_DATABASE_URL: postgresql://docmind_runtime:local-runtime-password-only@postgres:5432/docmind
+      DOCMIND_CREDENTIALS_FILE: /system/credentials.json
+      DOCMIND_LLM_PROVIDER: gateway
+      DOCMIND_GATEWAY_URL: http://gateway:8080
+      DOCMIND_GATEWAY_TOKEN: ia-docmind
+      DOCMIND_LLM_MODEL: ${MODEL:-qwen2.5:0.5b}
+      DOCMIND_QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-30}
+      # The load tests send far more than one person would.
+      DOCMIND_REQUESTS_PER_MINUTE: 1000000
+      DOCMIND_REQUESTS_PER_IP_PER_MINUTE: 1000000
+      DOCMIND_USE_RERANKER: "0"
+      DOCMIND_TEST_MODE: ${DOCMIND_TEST_MODE:-0}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4318
+    volumes:
+      - docmind-data:/data
+      - ./credentials.json:/system/credentials.json:ro
+    ports: ["127.0.0.1:8000:8000"]
+    restart: unless-stopped
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      gateway: {condition: service_healthy}
+      worker-0: {condition: service_healthy}
+      worker-1: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Loads this repository's own documents, so there is something to ask about.
+  library:
+    <<: *docmind
+    command: [python, /system/load_library.py, /library]
+    environment:
+      DOCMIND_API_URL: http://api:8000
+    volumes:
+      - ./load_library.py:/system/load_library.py:ro
+      - ../docs:/library:ro
+    depends_on:
+      api: {condition: service_healthy}
+
+  ui:
+    <<: *docmind
+    environment:
+      DOCMIND_API_URL: http://api:8000
+      DOCMIND_HOME: /tmp/docmind
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      library: {condition: service_completed_successfully}
+
+  telemetry:
+    image: grafana/otel-lgtm:0.32.1
+    volumes:
+      - ./telemetry/prometheus.yaml:/otel-lgtm/prometheus.yaml:ro
+      - ./telemetry/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/system.yaml:ro
+      - ./telemetry/dashboard.json:/system/dashboard.json:ro
+    ports: ["127.0.0.1:3000:3000"]
+
+volumes:
+  models:
+  gateway-data:
+  postgres-data:
+  docmind-data:

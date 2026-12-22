@@ -21,7 +21,7 @@
 //! there, so worker URLs must be reachable from the oracle too. Safe even when cache-oracle isn't
 //! running, `HttpSignalsProvider`'s staleness handling degrades to
 //! neutral/unwarmed signals when the oracle is unreachable, at which
-//! point SemanticRouter's own pre-warmup fallback round-robins, an
+//! point SemanticRouter's own pre-warmup fallback balances load, an
 //! already-tested path (see
 //! `pre_warmup_fallback_distributes_evenly_across_workers` in
 //! stratum-router).
@@ -129,8 +129,8 @@ async fn main() -> std::process::ExitCode {
                 "stratum-gateway: routing strategy = semantic (cache-oracle at {cache_oracle_url})"
             );
             println!(
-                "  if cache-oracle isn't reachable there, routing falls back to \
-                 round-robin automatically until it is (see main.rs doc comment)"
+                "  if cache-oracle isn't reachable there, each request goes to the \
+                 worker with the fewest unfinished requests until it is"
             );
             AppState::with_prefix_blocks(
                 node_id,

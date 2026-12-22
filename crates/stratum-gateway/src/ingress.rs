@@ -467,6 +467,12 @@ async fn handle_chat_completions(
         }
     };
 
+    // Held to the end of the handler, so a disconnected client is uncounted too.
+    let _in_flight = state
+        .worker_registry
+        .as_ref()
+        .and_then(|registry| registry.track_dispatch(&routing_decision.worker.worker_id));
+
     // Dispatch to the routed worker. Forwards the already-parsed request
     // as an Ollama-compatible /api/generate call. Worker unreachability
     // (connection refused, timeout, non-2xx) is a real, expected failure

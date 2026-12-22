@@ -17,7 +17,8 @@
 //! Degraded once it answers. A real completion then restores Healthy.
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::router::WorkerSpec;
@@ -66,6 +67,18 @@ pub struct WorkerEntry {
     /// Consecutive routing failures since last success.
     /// Used for implicit health degradation.
     pub consecutive_failures: u32,
+    /// Requests dispatched to this worker that have not finished.
+    in_flight: Arc<AtomicUsize>,
+}
+
+/// Counts one dispatched request until dropped, including on cancellation.
+#[derive(Debug)]
+pub struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl WorkerEntry {
@@ -77,6 +90,7 @@ impl WorkerEntry {
             registered_at: now,
             last_health_update: now,
             consecutive_failures: 0,
+            in_flight: Arc::default(),
         }
     }
 
@@ -166,6 +180,23 @@ impl WorkerRegistry {
             .filter(|e| e.health.is_routable())
             .map(|e| e.spec.clone())
             .collect()
+    }
+
+    /// Count a dispatch to this worker until the returned guard is dropped.
+    pub fn track_dispatch(&self, worker_id: &str) -> Option<InFlightGuard> {
+        let workers = self.workers.read().unwrap();
+        workers.get(worker_id).map(|entry| {
+            entry.in_flight.fetch_add(1, Ordering::Relaxed);
+            InFlightGuard(Arc::clone(&entry.in_flight))
+        })
+    }
+
+    /// Unfinished dispatches to this worker, 0 if it is not registered.
+    pub fn in_flight(&self, worker_id: &str) -> usize {
+        let workers = self.workers.read().unwrap();
+        workers
+            .get(worker_id)
+            .map_or(0, |entry| entry.in_flight.load(Ordering::Relaxed))
     }
 
     /// Return the workers that need a recovery probe.
@@ -349,6 +380,20 @@ mod tests {
         let routable = registry.routable_workers();
         assert_eq!(routable.len(), 1);
         assert_eq!(routable[0].worker_id, "worker-1");
+    }
+
+    #[test]
+    fn in_flight_counts_until_the_guard_is_dropped() {
+        let registry = WorkerRegistry::new();
+        registry.register(spec("worker-0"));
+        let first = registry.track_dispatch("worker-0");
+        let second = registry.track_dispatch("worker-0");
+        assert_eq!(registry.in_flight("worker-0"), 2);
+        drop(first);
+        assert_eq!(registry.in_flight("worker-0"), 1);
+        drop(second);
+        assert_eq!(registry.in_flight("worker-0"), 0);
+        assert!(registry.track_dispatch("unknown").is_none());
     }
 
     #[test]

@@ -15,7 +15,7 @@
 //!    fall back to round-robin so load distribution isn't silently disabled
 //!    during the cold-start window
 //! 5. Otherwise, fetch oracle signals for all routable workers and score them
-//! 6. Select the highest-scoring worker via select_best_with_score()
+//! 6. Select the highest-scoring worker via best_candidates(), rotating ties
 //! 7. Update the LinUCB bandit with the routing decision (deferred, actual
 //!    reward requires observing the outcome, so bandit.update() is called by
 //!    the caller after the inference completes, not here)
@@ -33,7 +33,7 @@ use crate::backpressure::{BackpressureController, BackpressureDecision, RouterSl
 use crate::cache_hit_index::CacheHitIndex;
 use crate::consistent_hash::affinity_bucket;
 use crate::router::{RouterError, RouterStrategy, RoutingDecision, WorkerSpec};
-use crate::scoring::{select_best_with_score, RoutingSignals, ScoreWeights};
+use crate::scoring::{best_candidates, RoutingSignals, ScoreWeights};
 use crate::worker_registry::{WorkerHealth, WorkerRegistry};
 
 /// Minimum number of oracle observations before trusting oracle signals.
@@ -115,11 +115,9 @@ pub struct SemanticRouter<P: WorkerSignalsProvider> {
     signals_provider: Arc<P>,
     backpressure: Arc<BackpressureController>,
     weights: Arc<RwLock<ScoreWeights>>,
-    /// Round-robin counter used only during pre-warmup fallback, when no
-    /// worker has enough oracle observations to trust score-based routing.
-    /// Mirrors RoundRobinRouter's counter design so behavior degrades to
-    /// something at least as good as the strategy this one replaces.
-    fallback_counter: std::sync::atomic::AtomicU64,
+    /// Rotates across equal choices: all workers before warm-up, and workers
+    /// tied for the best score afterwards.
+    rotation: std::sync::atomic::AtomicU64,
     /// Per-worker cache-hit indices. Computed locally and synchronously
     /// , this signal cannot come from the HTTP-polled signals_provider
     /// because cache_hit_prob is a (request, worker) pair signal, not
@@ -141,7 +139,7 @@ impl<P: WorkerSignalsProvider> SemanticRouter<P> {
             signals_provider,
             backpressure,
             weights: Arc::new(RwLock::new(ScoreWeights::equal())),
-            fallback_counter: std::sync::atomic::AtomicU64::new(0),
+            rotation: std::sync::atomic::AtomicU64::new(0),
             cache_hit_indices: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -305,7 +303,7 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
         // FIX 2: pre-warmup fallback. If NO worker has enough oracle
         // observations to be trusted, score-based selection would compare
         // identical neutral() signals across every candidate, and
-        // select_best_with_score's strict `>` tie-break pins every request to
+        // an index-order tie-break pins every request to
         // index 0, silently disabling load distribution during the exact
         // window (cold start, cache empty) where it matters most. This is
         // a regression versus RoundRobinRouter, the strategy being replaced.
@@ -316,7 +314,7 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
 
         if !any_warmed {
             let idx = self
-                .fallback_counter
+                .rotation
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize
                 % routable.len();
             return Ok(RoutingDecision {
@@ -333,13 +331,23 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
 
         // Score-based routing: at least one worker has trustworthy signals.
         let weights = self.current_weights();
+        // An unmeasured worker is assumed as loaded as the fullest measured
+        // one. Zero would make it beat every worker with real data.
+        let assumed_pressure = oracle_signals
+            .iter()
+            .filter(|s| s.n_observations >= MIN_ORACLE_PULLS)
+            .map(|s| s.signals.kv_pressure)
+            .fold(0.0, f64::max);
         let signals_vec: Vec<RoutingSignals> = oracle_signals
             .iter()
             .map(|s| {
                 let mut signals = if s.n_observations >= MIN_ORACLE_PULLS {
                     s.signals
                 } else {
-                    RoutingSignals::neutral()
+                    RoutingSignals {
+                        kv_pressure: assumed_pressure,
+                        ..RoutingSignals::neutral()
+                    }
                 };
                 // OVERWRITE: cache_hit_prob from the HTTP wire is always a
                 // placeholder (api.py permanently reports 0.0 for this field
@@ -353,14 +361,29 @@ impl<P: WorkerSignalsProvider> RouterStrategy for SemanticRouter<P> {
             })
             .collect();
 
-        let (best_idx, score) = select_best_with_score(&routable, &signals_vec, &weights)
+        let in_flight: Vec<usize> = worker_ids
+            .iter()
+            .map(|id| self.registry.in_flight(id))
+            .collect();
+        let (tied, score) = best_candidates(&routable, &signals_vec, &in_flight, &weights)
             .ok_or(RouterError::NoWorkersAvailable)?;
+        let best_idx = if tied.len() == 1 {
+            tied[0]
+        } else {
+            let turn = self
+                .rotation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tied[turn as usize % tied.len()]
+        };
 
         let worker = routable[best_idx].clone();
 
         Ok(RoutingDecision {
             score,
-            reason: format!("semantic:score={score:.3}"),
+            reason: format!(
+                "semantic:score={score:.3},in_flight={}",
+                in_flight[best_idx]
+            ),
             worker,
             oracle_snapshot: Some(crate::router::OracleSnapshot {
                 // From signals_vec[best_idx], the LOCALLY-CORRECTED
@@ -612,6 +635,64 @@ mod tests {
             [10, 10, 10],
             "pre-warmup fallback must distribute evenly, not pin to worker[0]"
         );
+    }
+
+    #[test]
+    fn scored_ties_rotate_and_repeats_return_to_the_warm_worker() {
+        let router = test_router(MockSignalsProvider::warmed(RoutingSignals::neutral()));
+        let workers = test_workers(2);
+        let route = |prompt: &str| {
+            let id = router
+                .route("key", prompt, &workers)
+                .unwrap()
+                .worker
+                .worker_id;
+            router.record_routing_outcome(&id, prompt);
+            id
+        };
+        let first = route("What is the capital of France?");
+        let second = route("Summarize why the sky appears blue.");
+        assert_ne!(first, second);
+        for _ in 0..3 {
+            assert_eq!(route("What is the capital of France?"), first);
+            assert_eq!(route("Summarize why the sky appears blue."), second);
+        }
+    }
+
+    #[test]
+    fn unmeasured_worker_does_not_beat_a_measured_one() {
+        struct OnlyFirstMeasured;
+        impl WorkerSignalsProvider for OnlyFirstMeasured {
+            fn signals_for_workers(&self, worker_ids: &[&str]) -> Vec<WorkerOracleSignals> {
+                worker_ids
+                    .iter()
+                    .map(|id| WorkerOracleSignals {
+                        worker_id: id.to_string(),
+                        signals: RoutingSignals {
+                            kv_pressure: if *id == "worker-0" { 0.4 } else { 0.0 },
+                            ..RoutingSignals::neutral()
+                        },
+                        n_observations: if *id == "worker-0" { 9 } else { 0 },
+                    })
+                    .collect()
+            }
+        }
+        let router = SemanticRouter::new(
+            Arc::new(WorkerRegistry::new()),
+            Arc::new(OnlyFirstMeasured),
+            Arc::new(BackpressureController::with_defaults()),
+        );
+        let workers = test_workers(2);
+        let picks: Vec<String> = (0..4)
+            .map(|_| {
+                router
+                    .route("key", "hi", &workers)
+                    .unwrap()
+                    .worker
+                    .worker_id
+            })
+            .collect();
+        assert_eq!(picks, ["worker-0", "worker-1", "worker-0", "worker-1"]);
     }
 
     #[test]

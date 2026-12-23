@@ -1,7 +1,7 @@
-# ADR-014: Send a Lost Request to Another Worker, and Probe Every Worker
+# ADR-014: Send a Lost Request to Another Worker, and Notice Workers That Stop or Slow Down
 
 **Status**: Accepted
-**Date**: 2026-12-22
+**Date**: 2026-12-22, extended 2026-12-23
 
 ## Context
 
@@ -9,19 +9,23 @@ With one of two workers stopped, about half of all new requests still went to it
 
 A frozen worker was worse. It accepts connections and never replies, so nothing counted as a failure and requests waited until the client gave up.
 
+Two more cases showed up once those were fixed. A worker's server can answer every probe while the model behind it hangs, and its requests then wait until the client gives up. And a worker that is ten times slower looked as good as any other until its queue was longer.
+
 ## Decision
 
 - **One second try.** If a worker cannot be reached, answers with a server error or returns an unfinished generation, the request goes once to a worker it has not tried. Client errors such as an unknown model are returned as they are.
-- **Probes.** The gateway asks every worker for its version every two seconds, with a two second timeout. Two silent probes in a row make a worker unavailable. Any reply counts as alive, and only a successful one brings an unavailable worker back.
+- **Probes.** The gateway asks every worker for its version every two seconds, with a two second timeout. Two silent probes in a row make a worker unavailable. Any reply counts as alive.
+- **Stall limit.** A worker that has unfinished requests and completes none for `STRATUM_STALL_SECONDS` becomes unavailable. A working worker completes something at least once per answer time, however long its queue is, so a busy one is not mistaken for a hung one. The limit is off by default, because only the operator knows the longest valid answer.
+- **Return after a real token.** An unavailable worker comes back once it answers a probe and then generates one token with the model that was used last.
 - **Release.** Requests that wait on a worker when it becomes unavailable are dropped there and take their second try.
-- **Refusals carry `Retry-After`.** A 429 or 503 from the gateway means the work was not started, and says when to ask again.
-- **Fewest unfinished requests first.** Until the scored strategy has cache data, requests go to the worker with the fewest unfinished calls. Before, they alternated regardless of how busy each worker was.
+- **Shortest expected wait first.** Until the scored strategy has cache data, a request goes to the worker with the lowest (unfinished requests + 1) × slowness. Slowness is the larger of two ratios: the worker's latest seconds per token against the fastest worker's, and its time without any answer against the usual length of a call. Below 1.5 it counts as 1, so that equal workers share the load. A measured speed expires after ten call times, so a worker that has recovered gets its share back.
+- **Refusals carry `Retry-After`.** Every reply with that header means the work was not started: a 429, a 503, and a 502 when no worker could be reached. When every worker is full, the suggested wait is the usual length of a call.
 
 ## Consequences
 
 - A generation can run twice, once on each worker. That is safe here because a generation changes nothing outside the worker. It would not be safe for a request with side effects.
 - Each try is a separate decision in the event log, so the log shows the failover.
-- A frozen worker holds its requests for up to about eight seconds before they move.
-- A probe shows that a worker's HTTP server answers. It does not show that the model generates at a normal speed, so a slow worker stays in service.
+- A frozen worker holds its requests for up to about eight seconds before they move, and a hung model for up to the stall limit and one probe. A slow worker keeps the requests it already has.
+- A slow worker is never removed. It gets work only while the others have long queues.
 - There is no hedging: a slow request is never sent to a second worker while the first still works on it.
-- Streaming replies are not supported by the gateway. Once they are, a second try is only safe before the first token has been sent.
+- Streaming replies are not supported by the gateway, and a request for one is refused. Once they are supported, a second try is only safe before the first token has been sent.

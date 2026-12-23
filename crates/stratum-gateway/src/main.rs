@@ -49,6 +49,11 @@
 //! `STRATUM_MAX_IN_FLIGHT` (default 64): unfinished requests allowed per
 //! worker under the semantic strategy. Requests beyond it get a 429.
 //!
+//! `STRATUM_STALL_SECONDS` (unset by default): under the semantic strategy, take
+//! a worker out of rotation when it has unfinished requests and has completed
+//! none for this long. It must exceed the longest answer you expect, which only
+//! the operator knows.
+//!
 //! `STRATUM_PREFIX_BLOCKS` (default 4096): 64-byte prompt blocks remembered per
 //! worker under the semantic strategy. Set it near what the backend can cache.
 //!
@@ -132,7 +137,7 @@ async fn main() -> std::process::ExitCode {
             );
             println!(
                 "  if cache-oracle isn't reachable there, each request goes to the \
-                 worker with the fewest unfinished requests until it is"
+                 worker with the shortest expected wait until it is"
             );
             AppState::with_prefix_blocks(
                 node_id,
@@ -152,6 +157,12 @@ async fn main() -> std::process::ExitCode {
 
     state.max_in_flight_per_worker =
         env_count("STRATUM_MAX_IN_FLIGHT", DEFAULT_MAX_IN_FLIGHT_PER_WORKER);
+    if std::env::var_os("STRATUM_STALL_SECONDS").is_some() {
+        let limit = std::time::Duration::from_secs(env_count("STRATUM_STALL_SECONDS", 1) as u64);
+        if let Some(registry) = &state.worker_registry {
+            registry.set_stall_limit(limit);
+        }
+    }
 
     let mut broken = state.broken.subscribe();
     let app = build_router(state);

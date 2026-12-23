@@ -14,13 +14,16 @@
 //!
 //! The gateway records dispatch outcomes and probes every worker in the
 //! background. A frozen worker accepts requests and never answers, so only a
-//! probe can tell it from a slow one. An Unavailable worker returns as Degraded
-//! once it answers a probe. A real completion then restores Healthy.
+//! probe can tell it from a slow one. A worker can also answer probes while the
+//! model behind it hangs. That shows only as unfinished requests of which none
+//! completes, see [`WorkerRegistry::remove_stalled`]. An Unavailable worker
+//! returns as Degraded once a probe succeeds. A real completion then restores
+//! Healthy.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
@@ -34,6 +37,32 @@ const UNAVAILABLE_AFTER_FAILURES: u32 = 10;
 /// Probes in a row without any answer at which a worker becomes Unavailable.
 /// One lost probe can be a brief pause, so it is not enough.
 const UNAVAILABLE_AFTER_SILENT_PROBES: u32 = 2;
+
+/// How many times slower than the fastest a worker must be to count as slow.
+/// Smaller differences are noise, and equal workers should share the load.
+const SLOW_FACTOR: f64 = 1.5;
+
+/// A measured speed is trusted for this many times the length of the call that
+/// showed it. The worker then gets a full share again, so that a recovery is
+/// noticed, and a worker that is still slow costs little.
+const SPEED_LASTS_CALLS: u32 = 10;
+
+/// Weight of the latest call in the average that says how long a call usually takes.
+const LATEST_CALL_WEIGHT: f64 = 0.2;
+
+/// How fast a worker produced its latest answer.
+#[derive(Debug, Clone, Copy)]
+struct Speed {
+    seconds_per_token: f64,
+    trusted_until: Instant,
+}
+
+/// What completed calls on any worker have shown.
+#[derive(Debug, Clone)]
+struct Usual {
+    model: String,
+    call_seconds: f64,
+}
 
 /// Health state of a single worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +95,9 @@ pub struct WorkerEntry {
     /// Used for implicit health degradation.
     pub consecutive_failures: u32,
     silent_probes: u32,
+    /// The latest answer, or the start of work after an idle time.
+    last_progress: Instant,
+    speed: Option<Speed>,
     /// Holds true while Unavailable, so waiting requests can leave at once.
     lost: watch::Sender<bool>,
     /// Requests dispatched to this worker that have not finished.
@@ -92,6 +124,8 @@ impl WorkerEntry {
             last_health_update: now,
             consecutive_failures: 0,
             silent_probes: 0,
+            last_progress: now,
+            speed: None,
             lost: watch::Sender::new(false),
             in_flight: Arc::default(),
         }
@@ -114,6 +148,7 @@ impl WorkerEntry {
     pub fn record_success(&mut self) {
         self.consecutive_failures = 0;
         self.last_health_update = Instant::now();
+        self.last_progress = self.last_health_update;
         if self.health == WorkerHealth::Degraded {
             self.set_health(WorkerHealth::Healthy);
         }
@@ -151,6 +186,8 @@ impl WorkerEntry {
 #[derive(Debug, Default)]
 pub struct WorkerRegistry {
     workers: RwLock<BTreeMap<String, WorkerEntry>>,
+    usual: RwLock<Option<Usual>>,
+    stall_limit: OnceLock<Duration>,
 }
 
 impl WorkerRegistry {
@@ -202,9 +239,11 @@ impl WorkerRegistry {
 
     /// Count a dispatch to this worker until the returned guard is dropped.
     pub fn track_dispatch(&self, worker_id: &str) -> Option<InFlightGuard> {
-        let workers = self.workers.read().unwrap();
-        workers.get(worker_id).map(|entry| {
-            entry.in_flight.fetch_add(1, Ordering::Relaxed);
+        let mut workers = self.workers.write().unwrap();
+        workers.get_mut(worker_id).map(|entry| {
+            if entry.in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
+                entry.last_progress = Instant::now();
+            }
             InFlightGuard(Arc::clone(&entry.in_flight))
         })
     }
@@ -215,6 +254,44 @@ impl WorkerRegistry {
         workers
             .get(worker_id)
             .map_or(0, |entry| entry.in_flight.load(Ordering::Relaxed))
+    }
+
+    /// How long a new request would wait at each worker, counted in answers of
+    /// the fastest one: the unfinished requests and the new one, times how much
+    /// slower the worker is. Two things show that: the speed of its latest answer,
+    /// and a time without any answer that is longer than a call usually takes. A
+    /// worker that shows neither counts as fast.
+    pub fn expected_waits(&self, worker_ids: &[&str]) -> Vec<f64> {
+        let usual_seconds = self.usual_call_time().map(|time| time.as_secs_f64());
+        let workers = self.workers.read().unwrap();
+        let now = Instant::now();
+        let speeds: Vec<Option<f64>> = worker_ids
+            .iter()
+            .map(|id| {
+                let speed = workers.get(*id)?.speed?;
+                (now < speed.trusted_until).then_some(speed.seconds_per_token)
+            })
+            .collect();
+        let fastest = speeds.iter().flatten().copied().fold(f64::MAX, f64::min);
+        worker_ids
+            .iter()
+            .zip(speeds)
+            .map(|(id, speed)| {
+                let Some(entry) = workers.get(*id) else {
+                    return 1.0;
+                };
+                let unfinished = entry.in_flight();
+                let measured = speed.map_or(1.0, |seconds| seconds / fastest);
+                let overdue = match usual_seconds {
+                    Some(usual) if unfinished > 0 => {
+                        (now - entry.last_progress).as_secs_f64() / usual
+                    }
+                    _ => 1.0,
+                };
+                let slowness = Some(measured.max(overdue)).filter(|&s| s >= SLOW_FACTOR);
+                (unfinished + 1) as f64 * slowness.unwrap_or(1.0)
+            })
+            .collect()
     }
 
     /// Wait until this worker is Unavailable. Never returns for a worker that
@@ -247,6 +324,48 @@ impl WorkerRegistry {
         lost
     }
 
+    /// Longest time a worker may hold unfinished requests without completing
+    /// one. While a worker works, some request completes at least once per
+    /// generation time, however many wait in its queue. The limit must therefore
+    /// exceed the longest valid generation. Unset, no worker is removed for this.
+    pub fn set_stall_limit(&self, limit: Duration) {
+        // A second call would silently change a running system, so it is ignored.
+        let _ = self.stall_limit.set(limit);
+    }
+
+    /// Make a worker Unavailable if it is stalled. Returns true if it was.
+    pub fn remove_stalled(&self, worker_id: &str) -> bool {
+        let Some(limit) = self.stall_limit.get() else {
+            return false;
+        };
+        let mut workers = self.workers.write().unwrap();
+        let Some(entry) = workers.get_mut(worker_id) else {
+            return false;
+        };
+        let stalled = entry.health.is_routable()
+            && entry.in_flight() > 0
+            && entry.last_progress.elapsed() >= *limit;
+        if stalled {
+            entry.set_health(WorkerHealth::Unavailable);
+        }
+        stalled
+    }
+
+    /// How long a call usually takes, queueing included. A place in a full queue
+    /// frees up within about that time.
+    pub fn usual_call_time(&self) -> Option<Duration> {
+        let usual = self.usual.read().unwrap();
+        usual
+            .as_ref()
+            .map(|usual| Duration::from_secs_f64(usual.call_seconds))
+    }
+
+    /// The model of the latest completed generation, on any worker.
+    pub fn last_model(&self) -> Option<String> {
+        let usual = self.usual.read().unwrap();
+        usual.as_ref().map(|usual| usual.model.clone())
+    }
+
     /// Readmit an Unavailable worker as Degraded after a successful probe.
     /// The failure count restarts at the Degraded threshold: answering a probe
     /// is weaker evidence than completing a generation. `probed` must match
@@ -257,6 +376,7 @@ impl WorkerRegistry {
             Some(entry) if entry.health == WorkerHealth::Unavailable && entry.spec == *probed => {
                 entry.set_health(WorkerHealth::Degraded);
                 entry.consecutive_failures = DEGRADED_AFTER_FAILURES;
+                entry.last_progress = entry.last_health_update;
                 true
             }
             _ => false,
@@ -275,6 +395,41 @@ impl WorkerRegistry {
         let mut workers = self.workers.write().unwrap();
         if let Some(entry) = workers.get_mut(worker_id) {
             entry.record_success();
+        }
+    }
+
+    /// Record a completed generation. `seconds_per_token` is `None` if the worker
+    /// did not report it.
+    pub fn record_completion(
+        &self,
+        worker_id: &str,
+        model: &str,
+        call_time: Duration,
+        seconds_per_token: Option<f64>,
+    ) {
+        let mut workers = self.workers.write().unwrap();
+        if let Some(entry) = workers.get_mut(worker_id) {
+            entry.record_success();
+            entry.speed = seconds_per_token.map(|seconds_per_token| Speed {
+                seconds_per_token,
+                trusted_until: entry.last_progress + call_time * SPEED_LASTS_CALLS,
+            });
+        }
+        let mut usual = self.usual.write().unwrap();
+        let latest = call_time.as_secs_f64();
+        let before = usual.as_ref().map_or(latest, |usual| usual.call_seconds);
+        *usual = Some(Usual {
+            model: model.to_string(),
+            call_seconds: before + LATEST_CALL_WEIGHT * (latest - before),
+        });
+    }
+
+    /// Record a reply that says nothing about the worker's health, such as a
+    /// refusal of an invalid request. It still shows that the worker works.
+    pub fn record_reply(&self, worker_id: &str) {
+        let mut workers = self.workers.write().unwrap();
+        if let Some(entry) = workers.get_mut(worker_id) {
+            entry.last_progress = Instant::now();
         }
     }
 
@@ -350,6 +505,63 @@ mod tests {
 
         assert!(registry.readmit(&worker));
         assert_eq!(registry.routable_workers(), vec![worker]);
+    }
+
+    #[test]
+    fn a_worker_that_completes_nothing_is_removed_while_others_stay() {
+        let registry = WorkerRegistry::new();
+        let limit = Duration::from_millis(40);
+        ["hung", "idle", "busy", "refusing"]
+            .iter()
+            .for_each(|id| registry.register(spec(id)));
+        let _calls = ["hung", "busy", "refusing"].map(|id| registry.track_dispatch(id));
+        std::thread::sleep(limit);
+        assert!(!registry.remove_stalled("hung"), "no limit is set");
+
+        registry.set_stall_limit(limit);
+        registry.record_completion("busy", "m", limit, None);
+        registry.record_reply("refusing");
+        let removed = ["hung", "idle", "busy", "refusing"].map(|id| registry.remove_stalled(id));
+        assert_eq!(removed, [true, false, false, false]);
+        assert_eq!(registry.health("hung"), Some(WorkerHealth::Unavailable));
+        assert_eq!(registry.last_model().as_deref(), Some("m"));
+
+        assert!(registry.readmit(&spec("hung")));
+        assert!(!registry.remove_stalled("hung"), "the time starts again");
+    }
+
+    #[test]
+    fn a_slow_worker_costs_more_until_its_measurement_is_old() {
+        let registry = WorkerRegistry::new();
+        let ids = ["fast", "similar", "slow", "unknown"];
+        ids.iter().for_each(|id| registry.register(spec(id)));
+        let minute = Duration::from_secs(60);
+        registry.record_completion("fast", "m", minute, Some(0.02));
+        registry.record_completion("similar", "m", minute, Some(0.025));
+        registry.record_completion("slow", "m", minute, Some(0.2));
+        let _one_each = ids.map(|id| registry.track_dispatch(id));
+        let waits = registry.expected_waits(&ids);
+        assert_eq!(waits[..2], [2.0, 2.0]);
+        assert!((waits[2] - 20.0).abs() < 1e-9);
+        assert_eq!(waits[3], 2.0);
+
+        registry.record_completion("slow", "m", Duration::ZERO, Some(0.2));
+        assert_eq!(registry.expected_waits(&ids), [2.0; 4]);
+    }
+
+    #[test]
+    fn a_worker_without_an_answer_for_longer_than_usual_costs_more() {
+        let registry = WorkerRegistry::new();
+        let ids = ["silent", "idle", "busy"];
+        ids.iter().for_each(|id| registry.register(spec(id)));
+        let _calls = ["silent", "busy"].map(|id| registry.track_dispatch(id));
+        let usual = Duration::from_millis(20);
+        std::thread::sleep(usual * 3);
+        registry.record_completion("busy", "m", usual, None);
+        assert_eq!(registry.usual_call_time(), Some(usual));
+        let waits = registry.expected_waits(&ids);
+        assert!(waits[0] >= 6.0, "three times the usual wait: {waits:?}");
+        assert_eq!(waits[1..], [1.0, 2.0]);
     }
 
     #[test]

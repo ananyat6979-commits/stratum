@@ -1,26 +1,15 @@
 name: System
-
-# Builds DocMind and the gateway and starts everything with one command. While
-# questions arrive, it restarts the gateways and workers in turn and then breaks
-# four parts, one at a time. A missed service target fails the check. The full
-# measurement takes about two hours, so it runs only when asked for from the
-# Actions tab.
 on:
-  pull_request:
-    branches: [main]
-    paths: ["system/**", "crates/**", "protos/**", ".github/workflows/system.yml"]
-  workflow_dispatch:
-
+  push:
+    branches: [tmp-measure-update]
 permissions:
   contents: read
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
   check:
-    if: github.event_name == 'pull_request'
+    if: true
     name: Start it and break it
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -41,46 +30,56 @@ jobs:
         run: docker compose logs --tail 100
 
   measure:
-    if: github.event_name != 'pull_request'
-    name: Measure (${{ matrix.mode }})
+    name: Measure (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         include:
-          - mode: stand-in
-            files: system/compose.yml:system/compose.stand-in.yml
-            rates: 4 8 12 14 16 20
-            step_seconds: 40
-            capacity: 16
-          - mode: model
-            files: system/compose.yml
-            rates: 0.02 0.04 0.06 0.08
-            step_seconds: 300
-            capacity: 0.06
-            faults: --only rolling_restart worker_stopped worker_frozen worker_slow worker_hung gateway_stopped gateway_frozen overload
+          - {name: "7", seed: 7, mode: stand-in, files: "system/compose.yml:system/compose.stand-in.yml", rates: "", step: 40, capacity: 16, only: "rolling_restart"}
+          - {name: "8", seed: 8, mode: stand-in, files: "system/compose.yml:system/compose.stand-in.yml", rates: "", step: 40, capacity: 16, only: "rolling_restart"}
+          - {name: "9", seed: 9, mode: stand-in, files: "system/compose.yml:system/compose.stand-in.yml", rates: "", step: 40, capacity: 16, only: "rolling_restart"}
+          - {name: "model, 7", seed: 7, mode: model, files: system/compose.yml, rates: "", step: 300, capacity: 0.06, only: "rolling_restart"}
+          - {name: "model, 8", seed: 8, mode: model, files: system/compose.yml, rates: "", step: 300, capacity: 0.06, only: "rolling_restart"}
+          - {name: "model, 9", seed: 9, mode: model, files: system/compose.yml, rates: "", step: 300, capacity: 0.06, only: "rolling_restart"}
     env:
       COMPOSE_FILE: ${{ matrix.files }}
+      MODE: ${{ matrix.mode }}
+      SEED: ${{ matrix.seed }}
+      RATES: ${{ matrix.rates }}
+      STEP: ${{ matrix.step }}
+      CAPACITY: ${{ matrix.capacity }}
+      ONLY: ${{ matrix.only }}
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
       - uses: astral-sh/setup-uv@v3
-      - name: Start the system
-        run: docker compose up --build --wait --wait-timeout 900
-      - name: Raise the load until a target is missed
-        run: uv run system/bench.py ramp --mode ${{ matrix.mode }} --rates ${{ matrix.rates }} --seconds ${{ matrix.step_seconds }} --out results/${{ matrix.mode }}-ramp.json
-      - name: Break each part
-        run: >
-          uv run system/bench.py faults --mode ${{ matrix.mode }} --capacity ${{ matrix.capacity }}
-          ${{ matrix.faults }} --out results/${{ matrix.mode }}-faults.json
+      - name: Before
+        env:
+          COMPOSE_FILE: ${{ matrix.files }}:measure/before.yml
+          DOCMIND_SOURCE: https://github.com/ananyat6979-commits/DocMind.git#4e5b526edaf29a7260cbfbdab5e0a310b55f6304
+          GATEWAY_URLS: http://gateway-0:8080
+        run: |
+          git checkout 2c63902 -- crates
+          sed -i 's/if is_worker:/if False:/' system/bench.py  # the first version cannot drain
+          bash measure/run.sh before
+      - name: After
+        if: always()
+        run: |
+          git rm -rq --cached crates && rm -rf crates && git checkout HEAD -- crates system/bench.py
+          docker compose down -v --rmi local
+          bash measure/run.sh after
       - name: Summarise
         if: always()
-        run: uv run system/bench.py table results/*.json | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+        run: |
+          for when in before after; do echo "## $when"; uv run system/bench.py table $when/*.json; done | tee -a "$GITHUB_STEP_SUMMARY"
+          uv run system/bench.py check after/*faults*.json || true
+      - name: Raw results
         if: always()
-        with:
-          name: ${{ matrix.mode }}
-          path: results
+        run: |
+          for f in before/*.json after/*.json; do echo "FILE $f"; jq -c . $f; done
       - name: Show logs
         if: failure()
         run: docker compose logs --tail 100
+

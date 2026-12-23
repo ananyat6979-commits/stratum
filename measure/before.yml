@@ -1,0 +1,5 @@
+# The first version sent a worker up to 64 calls at once and had no second gateway.
+services:
+  gateway-0: &gateway
+    environment: {STRATUM_MAX_IN_FLIGHT: 64}
+  gateway-1: *gateway

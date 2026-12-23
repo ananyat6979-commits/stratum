@@ -19,6 +19,15 @@ const OVERHEAD_BUCKETS: &[f64] = &[
 const GENERATION_BUCKETS: &[f64] = &[
     0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 120.0,
 ];
+/// Every way a call to a worker can end.
+const OUTCOMES: &[&str] = &[
+    "completed",
+    "abandoned",
+    "unreachable",
+    "error_status",
+    "incomplete",
+    "lost",
+];
 
 pub struct Metrics {
     registry: Registry,
@@ -128,6 +137,10 @@ impl Metrics {
             self.in_flight
                 .with_label_values(&[id])
                 .set(worker.in_flight() as i64);
+            // Prometheus sees an increase only if it has read the zero before it.
+            for outcome in OUTCOMES {
+                self.dispatches.with_label_values(&[id, outcome]);
+            }
         }
         let mut text = Vec::new();
         TextEncoder::new()
@@ -202,6 +215,7 @@ impl<'a> DispatchTimer<'a> {
     }
 
     pub fn finish(mut self, outcome: &'static str) -> Duration {
+        debug_assert!(OUTCOMES.contains(&outcome));
         self.outcome = outcome;
         self.started.elapsed()
     }
@@ -220,6 +234,8 @@ impl Drop for DispatchTimer<'_> {
 
 #[cfg(test)]
 mod tests {
+    use stratum_router::router::WorkerSpec;
+
     use super::*;
 
     #[test]
@@ -240,6 +256,15 @@ mod tests {
         assert!(metrics
             .render(None)
             .contains("stratum_requests_total{status=\"cancelled\"} 1"));
+    }
+
+    #[test]
+    fn every_outcome_is_shown_before_it_happens() {
+        let workers = WorkerRegistry::new();
+        workers.register(WorkerSpec::new("worker-0", "http://worker"));
+        let text = Metrics::default().render(Some(&workers));
+        assert!(text
+            .contains("stratum_worker_dispatches_total{outcome=\"lost\",worker=\"worker-0\"} 0"));
     }
 
     #[test]

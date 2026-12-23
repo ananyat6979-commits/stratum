@@ -18,6 +18,7 @@
 //! handler uses the `Bytes` extractor and parses manually with
 //! `serde_json::from_slice`.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,11 +40,12 @@ use stratum_router::router::{
     route_and_log, RoundRobinRouter, RouterError, RouterStrategy, RoutingDecision, WorkerSpec,
 };
 use stratum_router::semantic_router::SemanticRouter;
-use stratum_router::worker_registry::{InFlightGuard, WorkerRegistry};
+use stratum_router::worker_registry::{InFlightGuard, WorkerEntry, WorkerRegistry};
 
 use crate::metrics::{DispatchTimer, Metrics, RequestTimer};
 use crate::proto::{
-    to_inference_request, to_openai_completion, to_worker_payload, OpenAiCompatRequest,
+    seconds_per_token, to_inference_request, to_openai_completion, to_worker_payload,
+    OpenAiCompatRequest,
 };
 use crate::rate_limit::RateLimiter;
 use crate::sla::{assign_sla_class, SlaClass};
@@ -68,48 +70,83 @@ pub const DEFAULT_MAX_IN_FLIGHT_PER_WORKER: usize = 64;
 
 /// Probe every worker until the registry is dropped.
 ///
-/// Any HTTP reply shows that the worker is alive. Only a successful one brings
-/// an Unavailable worker back.
+/// Any HTTP reply shows that the worker's server is alive. An Unavailable
+/// worker comes back only once it completes a generation.
 async fn probe_workers(
     registry: Weak<WorkerRegistry>,
     client: reqwest::Client,
     interval: Duration,
 ) {
+    let mut probes = tokio::task::JoinSet::new();
+    let mut probing = HashSet::new();
     loop {
         tokio::time::sleep(interval).await;
+        while let Some(finished) = probes.try_join_next() {
+            probing.remove(&finished.expect("a probe must not panic"));
+        }
         // Do not keep the registry alive across a network wait.
         let Some(workers) = registry.upgrade().map(|r| r.all_workers()) else {
             return;
         };
-        let mut probes = tokio::task::JoinSet::new();
-        for worker in workers.into_iter().map(|entry| entry.spec) {
+        for entry in workers {
+            // A hung worker holds its probe for minutes, which must not delay the others.
+            if !probing.insert(entry.spec.worker_id.clone()) {
+                continue;
+            }
             let (registry, client) = (registry.clone(), client.clone());
-            probes.spawn(async move { probe(&registry, &client, &worker).await });
+            probes.spawn(async move {
+                probe(&registry, &client, &entry).await;
+                entry.spec.worker_id
+            });
         }
-        probes.join_all().await;
     }
 }
 
-async fn probe(registry: &Weak<WorkerRegistry>, client: &reqwest::Client, worker: &WorkerSpec) {
+async fn probe(registry: &Weak<WorkerRegistry>, client: &reqwest::Client, entry: &WorkerEntry) {
+    let worker = &entry.spec;
     // Ollama answers this route without loading a model.
     let reply = client
         .get(format!("{}/api/version", worker.address))
         .timeout(PROBE_TIMEOUT)
         .send()
         .await;
-    let Some(registry) = registry.upgrade() else {
+    let Some(last_model) = registry.upgrade().map(|registry| {
+        if registry.record_probe(&worker.worker_id, reply.is_ok()) {
+            tracing::warn!(
+                stratum.worker_id = %worker.worker_id,
+                "worker stopped answering probes, removed from routing"
+            );
+        }
+        if registry.remove_stalled(&worker.worker_id) {
+            tracing::warn!(
+                stratum.worker_id = %worker.worker_id,
+                "worker accepts requests but completes none, removed from routing"
+            );
+        }
+        registry.last_model()
+    }) else {
         return;
     };
-    if registry.record_probe(&worker.worker_id, reply.is_ok()) {
-        tracing::warn!(
-            stratum.worker_id = %worker.worker_id,
-            "worker stopped answering probes, removed from routing"
-        );
+    if entry.health.is_routable() || !reply.is_ok_and(|r| r.status().is_success()) {
+        return;
     }
-    if reply.is_ok_and(|r| r.status().is_success()) && registry.readmit(worker) {
+    // The model can hang behind a server that answers, so ask it for one token.
+    // This also loads the model, which would otherwise delay the next request.
+    if let Some(model) = last_model {
+        let one_token = json!({
+            "model": model,
+            "prompt": "Hi",
+            "stream": false,
+            "options": { "num_predict": 1 },
+        });
+        if generate(client, worker, &one_token).await.is_err() {
+            return;
+        }
+    }
+    if registry.upgrade().is_some_and(|r| r.readmit(worker)) {
         tracing::info!(
             stratum.worker_id = %worker.worker_id,
-            "worker answered a probe, readmitted as degraded"
+            "worker passed a probe, readmitted as degraded"
         );
     }
 }
@@ -143,10 +180,9 @@ pub struct AppState {
     /// Health-aware worker registry. `None` for `AppState::new`/
     /// `with_rate_limiter` (the RoundRobinRouter-over-a-static-list path
     /// that predates this field and every existing gateway test depends
-    /// on). `Some` for `AppState::with_semantic_router`, which is also
-    /// the only constructor that populates it and the only one where
-    /// `record_success`/`record_failure` are called from the dispatch
-    /// path: see `handle_chat_completions`.
+    /// on). `Some` for `AppState::with_semantic_router`, the only constructor
+    /// that populates it. The dispatch loop reports every outcome to it:
+    /// see `complete_chat`.
     pub worker_registry: Option<Arc<WorkerRegistry>>,
     /// Unfinished requests allowed per registered worker. Unused when
     /// `worker_registry` is `None`.
@@ -624,7 +660,6 @@ async fn complete_chat(
         )
             .into_response();
     }
-
     let auth_header = extract_auth_header(headers);
 
     // SLA class is assigned twice in this function's call graph: once here
@@ -738,18 +773,30 @@ async fn complete_chat(
                 stratum.routed_to_worker = %worker.worker_id,
             ))
             .await;
-        *worker_time += timer.finish(
+        let call_time = timer.finish(
             result
                 .as_ref()
                 .map_or_else(|e| e.outcome(), |_| "completed"),
         );
+        *worker_time += call_time;
+        if let (Ok(generation), Some(registry)) = (&result, &state.worker_registry) {
+            // Only a completed generation shows that the worker is healthy.
+            registry.record_completion(
+                &worker.worker_id,
+                &parsed.model,
+                call_time,
+                seconds_per_token(generation),
+            );
+        }
 
         let Err(e) = &result else {
             break (routing_decision, result);
         };
-        if e.is_worker_fault() {
-            if let Some(registry) = &state.worker_registry {
+        if let Some(registry) = &state.worker_registry {
+            if e.is_worker_fault() {
                 registry.record_failure(&worker.worker_id);
+            } else {
+                registry.record_reply(&worker.worker_id);
             }
         }
         tracing::warn!(
@@ -773,11 +820,8 @@ async fn complete_chat(
     match result {
         Ok(worker_body) => {
             // Only a completed generation teaches the router that this worker
-            // holds the prompt, or shows that the worker is healthy.
+            // holds the prompt.
             state.router.record_outcome(&worker.worker_id, prompt_text);
-            if let Some(registry) = &state.worker_registry {
-                registry.record_success(&worker.worker_id);
-            }
             tracing::info!(
                 stratum.replay_key = %inference_request.replay_key,
                 stratum.routed_to_worker = %worker.worker_id,
@@ -1388,9 +1432,57 @@ mod tests {
             let response = app.oneshot(json_request(HELLO, None)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
         }
-        // The second choice also takes a turn in the rotation, so each request
-        // meets the dead worker first and leaves two decisions.
-        assert_eq!(state.event_log.len().expect("log length"), 8);
+        // Two requests met the dead worker first, and left two decisions each.
+        assert_eq!(state.event_log.len().expect("log length"), 6);
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_model_hangs_returns_only_once_it_generates() {
+        use stratum_router::worker_registry::WorkerHealth;
+
+        let hung = Arc::new(watch::Sender::new(true));
+        let hung_worker = Arc::clone(&hung);
+        // Its server answers every probe. Only its generations never end.
+        let worker_app = Router::new()
+            .route("/api/version", get(|| async { "{}" }))
+            .route(
+                "/api/generate",
+                post(move || {
+                    let mut hung = hung_worker.subscribe();
+                    async move {
+                        hung.wait_for(|hung| !hung).await.expect("test is running");
+                        r#"{"response":"hello","done":true}"#
+                    }
+                }),
+            );
+        let state = two_worker_state(start_worker(worker_app).await, healthy_worker().await);
+        let registry = state.worker_registry.clone().expect("registry");
+        registry.set_stall_limit(Duration::from_millis(50));
+        // The gateway remembers which model to try from the last completed answer.
+        registry.record_completion("worker-1", "fixture", Duration::ZERO, None);
+        tokio::spawn(probe_workers(
+            Arc::downgrade(&registry),
+            reqwest::Client::new(),
+            Duration::from_millis(5),
+        ));
+
+        let request = build_router(state).oneshot(json_request(HELLO, None));
+        let response = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("the request moved on")
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(registry.health("worker-0"), Some(WorkerHealth::Unavailable));
+
+        hung.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.health("worker-0") != Some(WorkerHealth::Degraded) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker readmitted after it generates");
     }
 
     #[tokio::test]

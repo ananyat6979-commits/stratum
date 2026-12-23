@@ -117,6 +117,14 @@ pub fn to_worker_payload(parsed: &OpenAiCompatRequest) -> serde_json::Value {
     payload
 }
 
+/// Generation speed as Ollama reports it, without queueing or prompt processing.
+/// `None` if the worker does not report it.
+pub fn seconds_per_token(worker_body: &serde_json::Value) -> Option<f64> {
+    let tokens = worker_body["eval_count"].as_u64().filter(|&n| n > 0)?;
+    let nanoseconds = worker_body["eval_duration"].as_u64().filter(|&n| n > 0)?;
+    Some(nanoseconds as f64 / 1e9 / tokens as f64)
+}
+
 /// Builds the OpenAI response fields from a completed Ollama generation.
 pub fn to_openai_completion(
     replay_key: &str,
@@ -251,6 +259,10 @@ mod tests {
 
         let uncounted = to_openai_completion("key", "m", &serde_json::json!({ "response": "hi" }));
         assert!(uncounted["usage"].is_null());
+
+        let timed = serde_json::json!({ "eval_count": 4, "eval_duration": 100_000_000 });
+        assert_eq!(seconds_per_token(&timed), Some(0.025));
+        assert_eq!(seconds_per_token(&counted), None);
     }
 
     #[test]

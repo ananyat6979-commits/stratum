@@ -133,3 +133,29 @@ jobs:
 
       - name: Run test suite
         run: uv run --no-sync pytest -q
+
+  terraform:
+    name: Terraform (fmt, validate, test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: system/azure
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+
+      - name: Install the providers
+        run: terraform init -backend=false -lockfile=readonly
+
+      - name: Format check
+        run: terraform fmt -check
+
+      - name: Validate
+        run: terraform validate
+
+      # Without an account: only the API is public, and every part has a second copy.
+      - name: Test
+        run: terraform test

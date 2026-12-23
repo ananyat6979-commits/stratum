@@ -30,7 +30,7 @@ pub enum SlaClass {
 
 impl SlaClass {
     /// Returns the display name used in metrics labels and log fields.
-    /// Kept lowercase and stable — changing these breaks dashboards.
+    /// Kept lowercase and stable: changing these breaks dashboards.
     pub fn as_str(&self) -> &'static str {
         match self {
             SlaClass::Realtime => "realtime",
@@ -44,7 +44,7 @@ impl SlaClass {
 ///
 /// # Arguments
 /// * `auth_header` - The raw value of the `Authorization` header, or `None`
-///   if the header is absent. A missing header is treated as BATCH — no error.
+///   if the header is absent. A missing header is treated as BATCH, no error.
 ///
 /// # Examples
 /// ```
@@ -60,7 +60,7 @@ pub fn assign_sla_class(auth_header: Option<&str>) -> SlaClass {
         return SlaClass::Batch;
     };
 
-    // Reject anything that doesn't start with "Bearer " — malformed headers
+    // Reject anything that doesn't start with "Bearer ": malformed headers
     // must never accidentally receive elevated priority.
     let Some(token) = header.strip_prefix("Bearer ") else {
         return SlaClass::Batch;
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn unrecognized_token_assigns_batch_not_error() {
-        // Unknown tokens must never cause errors — fail-safe to BATCH
+        // Unknown tokens must never cause errors: fail-safe to BATCH
         assert_eq!(
             assign_sla_class(Some("Bearer unknown-token")),
             SlaClass::Batch
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn as_str_returns_stable_labels() {
-        // These strings are used as Prometheus label values — must never change
+        // These strings are used as Prometheus label values: must never change
         assert_eq!(SlaClass::Realtime.as_str(), "realtime");
         assert_eq!(SlaClass::Interactive.as_str(), "interactive");
         assert_eq!(SlaClass::Batch.as_str(), "batch");

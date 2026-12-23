@@ -42,7 +42,7 @@ execution discipline forbids.
 **Pros**: The `tracing` crate is already in the dependency tree as a
 transitive dependency of `axum`. Making it explicit adds zero new
 transitive dependencies. `tracing-subscriber` with a JSON formatter
-writes OTel-compatible structured spans to stdout — these are parseable
+writes OTel-compatible structured spans to stdout. These are parseable
 by Loki (when available) and verifiable locally by reading stdout.
 Span field names are defined as Rust constants in `telemetry::fields`,
 making them compile-checked across the codebase rather than freeform
@@ -76,7 +76,7 @@ startup.
   `init_telemetry()`. The span structure is unchanged.
 
 **Negative**:
-- Spans go to stdout in development — this is noise if the developer
+- Spans go to stdout in development. This is noise if the developer
   doesn't want to see them. Controlled via `RUST_LOG` env var
   (`RUST_LOG=warn` silences info spans).
 - Without a running collector, there is no distributed trace to view.

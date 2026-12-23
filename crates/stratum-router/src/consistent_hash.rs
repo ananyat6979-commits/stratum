@@ -55,7 +55,7 @@ pub fn hash_key<K: Hash>(key: &K) -> u64 {
 
 /// Select a bucket index for the given session_id using jump consistent hash.
 ///
-/// If `session_id` is `None`, returns `None` — the caller should fall back
+/// If `session_id` is `None`, returns `None`: the caller should fall back
 /// to round-robin or the scoring-based router for requests without sessions.
 pub fn affinity_bucket(session_id: Option<&str>, num_buckets: usize) -> Option<usize> {
     let session_id = session_id?;
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn jump_hash_distributes_across_buckets() {
         // With 1000 keys and 4 buckets, each bucket should get roughly 250.
-        // Allow generous tolerance (±15%) — exact uniformity is not guaranteed.
+        // Allow generous tolerance (±15%): exact uniformity is not guaranteed.
         let n = 4;
         let mut counts = vec![0usize; n];
         for key in 0..1000u64 {

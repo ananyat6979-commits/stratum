@@ -7,12 +7,12 @@
 //!
 //! # Design
 //! Three token buckets, one per SLA class (REALTIME, INTERACTIVE, BATCH).
-//! Each bucket is independent — BATCH saturation never blocks REALTIME.
+//! Each bucket is independent: BATCH saturation never blocks REALTIME.
 //! Within each SLA class, requests are admitted on a first-come basis.
 //!
 //! The router checks the backpressure system BEFORE making a routing
 //! decision. A rejected request never reaches the scoring function or
-//! the worker — this prevents the oracle from being queried under load.
+//! the worker: this prevents the oracle from being queried under load.
 //!
 //! # Token Bucket Parameters
 //! Parameters are intentionally conservative defaults. Phase 3's
@@ -20,7 +20,7 @@
 //! See `BucketConfig` for the tuning rationale.
 //!
 //! # Relationship to stratum-gateway rate limiter
-//! The gateway's rate limiter (rate_limit.rs) controls ingress rate —
+//! The gateway's rate limiter (rate_limit.rs) controls ingress rate,
 //! how many requests per second enter STRATUM at all.
 //! These buckets are a second rate limit, checked per class before routing.
 //! Neither one bounds concurrency. The gateway caps unfinished requests per
@@ -92,7 +92,7 @@ impl TokenBucket {
 
 /// Per-SLA-class backpressure controller.
 ///
-/// Thread-safe via per-bucket mutexes. The three mutexes are independent —
+/// Thread-safe via per-bucket mutexes. The three mutexes are independent:
 /// a slow BATCH consumer never blocks a REALTIME admission check.
 pub struct BackpressureController {
     realtime: Mutex<TokenBucket>,
@@ -112,7 +112,7 @@ impl BackpressureController {
 
     /// Construct with default configuration.
     ///
-    /// Defaults are deliberately conservative — tuned for a 2-worker
+    /// Defaults are deliberately conservative, tuned for a 2-worker
     /// laptop cluster. Increase for server-class hardware.
     ///
     /// REALTIME: small capacity (10), fast refill (10/sec)
@@ -140,7 +140,7 @@ impl BackpressureController {
     /// Check whether a request of the given SLA class should be admitted.
     ///
     /// Consumes one token if admitted. Tokens are not returned if the
-    /// subsequent routing call fails — backpressure is conservative
+    /// subsequent routing call fails: backpressure is conservative
     /// under failures.
     pub fn check(&self, sla_class: RouterSlaClass) -> BackpressureDecision {
         let admitted = match sla_class {

@@ -41,7 +41,7 @@ import httpx
 
 HERE = Path(__file__).resolve().parent
 API = "http://127.0.0.1:8000"
-GATEWAYS = ("http://127.0.0.1:8080", "http://127.0.0.1:8081")
+GATEWAYS: tuple[str, ...] = ("http://127.0.0.1:8080", "http://127.0.0.1:8081")
 WORKER_1 = "http://127.0.0.1:9001"
 HEADERS = {"X-API-Key": "local-demo-key"}
 CLIENT_TIMEOUT_SECONDS = 200.0  # longer than any query deadline used here

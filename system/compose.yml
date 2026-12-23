@@ -50,10 +50,10 @@ x-gateway: &gateway
     STRATUM_WORKER_0_URL: http://worker-0:11434
     STRATUM_WORKER_1_URL: http://worker-1:11434
     STRATUM_MAX_IN_FLIGHT: ${WORKER_SLOTS:-1}
-    # Questions in line per worker. One answer takes about 30 s on four cores, so
-    # with a longer line they would only time out.
+    # Questions in line per worker. If one worker is lost while the line is full, the
+    # other can still answer everything that was accepted within DocMind's 170 s.
     STRATUM_MAX_WAITING: ${WORKER_QUEUE:-2}
-    # A worker says nothing while it reads the passages, which takes 10 to 25 s here.
+    # A worker says nothing while it reads the passages, which takes 5 to 30 s here.
     STRATUM_STALL_SECONDS: ${STALL_SECONDS:-50}
     STRATUM_EVENT_LOG_PATH: /data/events.redb
     # About half a gigabyte. Without a limit the log grows until the disk is full.

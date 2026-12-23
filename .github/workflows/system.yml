@@ -1,9 +1,10 @@
 name: System
 
-# Builds DocMind and the gateway, starts everything with one command, and breaks
-# four parts of it while questions arrive. A missed service target fails the
-# check. The full measurement takes about two hours, so it runs only when asked
-# for from the Actions tab.
+# Builds DocMind and the gateway and starts everything with one command. While
+# questions arrive, it restarts the gateways and workers in turn and then breaks
+# four parts, one at a time. A missed service target fails the check. The full
+# measurement takes about two hours, so it runs only when asked for from the
+# Actions tab.
 on:
   pull_request:
     branches: [main]
@@ -30,9 +31,9 @@ jobs:
       - uses: astral-sh/setup-uv@v3
       - name: Start the system
         run: docker compose up --build --wait --wait-timeout 300
-      - name: Break four parts under load
+      - name: Restart it and break it under load
         run: |
-          uv run system/bench.py faults --mode stand-in --capacity 16 --only worker_stopped worker_hung gateway_stopped database_frozen --out result.json
+          uv run system/bench.py faults --mode stand-in --capacity 16 --only rolling_restart worker_stopped worker_hung gateway_stopped database_frozen --out result.json
           uv run system/bench.py table result.json | tee -a "$GITHUB_STEP_SUMMARY"
           uv run system/bench.py check result.json
       - name: Show logs
@@ -58,7 +59,7 @@ jobs:
             rates: 0.02 0.04 0.06 0.08
             step_seconds: 300
             capacity: 0.06
-            faults: --only worker_stopped worker_frozen worker_slow worker_hung gateway_stopped gateway_frozen overload
+            faults: --only rolling_restart worker_stopped worker_frozen worker_slow worker_hung gateway_stopped gateway_frozen overload
     env:
       COMPOSE_FILE: ${{ matrix.files }}
     steps:

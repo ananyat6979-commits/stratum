@@ -26,6 +26,7 @@ Two more cases showed up once those were fixed. A worker's server can answer eve
 - A generation can run twice, once on each worker. That is safe here because a generation changes nothing outside the worker. It would not be safe for a request with side effects.
 - Each try is a separate decision in the event log, so the log shows the failover.
 - A frozen worker holds its requests for up to about eight seconds before they move, and a hung model for up to the stall limit and one probe. A slow worker keeps the requests it already has. [ADR-016](ADR-016-requests-wait-in-the-gateway.md) keeps the number of requests that this can happen to small.
-- A slow worker is never removed. It gets work only when the others would take longer.
+- A slow worker is removed only if it is silent for longer than the stall limit. Otherwise it stays, and gets work only when the others would take longer.
+- An answer may take any time while its parts arrive. The caller's own deadline ends it: when the caller leaves, the gateway drops the call and the worker stops working on it.
 - There is no hedging: a slow request is never sent to a second worker while the first still works on it.
 - The gateway passes an answer on only once it is complete, and refuses a request for a streamed reply. If it passed the parts on, a second try would only be safe before the first of them.

@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, HistogramTimer, HistogramVec, IntCounterVec, IntGaugeVec,
-    Opts, Registry, TextEncoder,
+    Encoder, Histogram, HistogramOpts, HistogramTimer, HistogramVec, IntCounterVec, IntGauge,
+    IntGaugeVec, Opts, Registry, TextEncoder,
 };
 use stratum_router::worker_registry::{WorkerHealth, WorkerRegistry};
 
@@ -38,6 +38,7 @@ pub struct Metrics {
     dispatches: IntCounterVec,
     dispatch_duration: HistogramVec,
     first_token: HistogramVec,
+    waiting: IntGauge,
     in_flight: IntGaugeVec,
     routable: IntGaugeVec,
 }
@@ -79,8 +80,17 @@ impl Default for Metrics {
         registry
             .register(Box::new(decision.clone()))
             .expect("unique metric");
+        let waiting = IntGauge::new(
+            "stratum_requests_waiting",
+            "Requests in line, because every worker is busy.",
+        )
+        .expect("valid metric");
+        registry
+            .register(Box::new(waiting.clone()))
+            .expect("unique metric");
         Self {
             decision,
+            waiting,
             requests: counter(
                 "stratum_requests_total",
                 "Requests by HTTP status, or `cancelled` if the client left first.",
@@ -134,8 +144,10 @@ impl Metrics {
         self.decision.start_timer()
     }
 
-    /// Render every metric in the Prometheus text format.
-    pub fn render(&self, workers: Option<&WorkerRegistry>) -> String {
+    /// Render every metric in the Prometheus text format. `waiting` is the length
+    /// of the line.
+    pub fn render(&self, workers: Option<&WorkerRegistry>, waiting: usize) -> String {
+        self.waiting.set(waiting as i64);
         for worker in workers.map(WorkerRegistry::all_workers).unwrap_or_default() {
             let id = worker.spec.worker_id.as_str();
             self.routable
@@ -259,7 +271,7 @@ mod tests {
         let timer = RequestTimer::start(&metrics);
         std::thread::sleep(Duration::from_millis(30));
         timer.finish("200", Duration::from_secs(60));
-        let text = metrics.render(None);
+        let text = metrics.render(None, 0);
         assert!(text.contains("stratum_requests_total{status=\"200\"} 1"));
         assert!(text.contains("stratum_gateway_overhead_seconds_sum{status=\"200\"} 0\n"));
     }
@@ -269,7 +281,7 @@ mod tests {
         let metrics = Metrics::default();
         drop(RequestTimer::start(&metrics));
         assert!(metrics
-            .render(None)
+            .render(None, 0)
             .contains("stratum_requests_total{status=\"cancelled\"} 1"));
     }
 
@@ -277,7 +289,7 @@ mod tests {
     fn every_outcome_is_shown_before_it_happens() {
         let workers = WorkerRegistry::new();
         workers.register(WorkerSpec::new("worker-0", "http://worker"));
-        let text = Metrics::default().render(Some(&workers));
+        let text = Metrics::default().render(Some(&workers), 0);
         assert!(text
             .contains("stratum_worker_dispatches_total{outcome=\"lost\",worker=\"worker-0\"} 0"));
     }
@@ -287,7 +299,7 @@ mod tests {
         let metrics = Metrics::default();
         DispatchTimer::start(&metrics, "worker-0").finish("completed");
         drop(DispatchTimer::start(&metrics, "worker-0"));
-        let text = metrics.render(None);
+        let text = metrics.render(None, 0);
         for outcome in ["completed", "abandoned"] {
             assert!(text.contains(&format!(
                 "stratum_worker_dispatches_total{{outcome=\"{outcome}\",worker=\"worker-0\"}} 1"

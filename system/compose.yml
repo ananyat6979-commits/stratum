@@ -22,6 +22,7 @@ x-worker: &worker
   logging: *logging
   environment: &worker-environment
     OLLAMA_MODELS: /models
+    MODEL: ${MODEL:-qwen2.5:0.5b}
     # A question plus five passages does not fit the 4096 token default safely.
     OLLAMA_CONTEXT_LENGTH: 8192
     OLLAMA_NUM_PARALLEL: ${WORKER_SLOTS:-1}
@@ -32,9 +33,10 @@ x-worker: &worker
   depends_on:
     model: {condition: service_completed_successfully}
   healthcheck:
-    test: [CMD, ollama, list]
+    # Loads the model too, so that the first question does not wait for it.
+    test: [CMD-SHELL, 'ollama ps | grep -q "$$MODEL" || ollama run "$$MODEL" ""']
     interval: 5s
-    timeout: 5s
+    timeout: 2m
     retries: 20
 
 x-gateway: &gateway
@@ -47,9 +49,10 @@ x-gateway: &gateway
     STRATUM_BIND_ADDRESS: 0.0.0.0
     STRATUM_WORKER_0_URL: http://worker-0:11434
     STRATUM_WORKER_1_URL: http://worker-1:11434
-    # Unfinished calls per worker. One answer takes about 25 s on four cores,
-    # so a longer queue would only make questions time out.
-    STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-3}
+    STRATUM_MAX_IN_FLIGHT: ${WORKER_SLOTS:-1}
+    # Questions in line per worker. One answer takes about 30 s on four cores, so
+    # with a longer line they would only time out.
+    STRATUM_MAX_WAITING: ${WORKER_QUEUE:-2}
     # A worker says nothing while it reads the passages, which takes 10 to 25 s here.
     STRATUM_STALL_SECONDS: ${STALL_SECONDS:-50}
     STRATUM_EVENT_LOG_PATH: /data/events.redb
@@ -139,9 +142,10 @@ services:
       DOCMIND_GATEWAY_URL: ${GATEWAY_URLS:-http://gateway-0:8080,http://gateway-1:8080}
       DOCMIND_GATEWAY_TOKEN: ia-docmind
       DOCMIND_LLM_MODEL: ${MODEL:-qwen2.5:0.5b}
-      # Below the gateways' own limit of 120 s per worker call.
-      DOCMIND_QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-110}
-      # Per server process, of which there are two. About what the workers accept, so
+      # Long enough to notice a hung worker and still get the answer from the other
+      # one. The app gives up after 180 s.
+      DOCMIND_QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-170}
+      # Per server process, of which there are two. About what the gateway accepts, so
       # that questions are refused here, before any search work is spent on them.
       DOCMIND_MAX_ACTIVE_QUERIES: ${ACTIVE_QUERIES:-4}
       # The load tests send far more than one person would.

@@ -47,7 +47,12 @@
 //! gateway logs. Give each instance its own so their logs can be told apart.
 //!
 //! `STRATUM_MAX_IN_FLIGHT` (default 64): unfinished requests allowed per
-//! worker under the semantic strategy. Requests beyond it get a 429.
+//! worker under the semantic strategy. The best value is the number a worker
+//! runs at once, because more would only queue there.
+//!
+//! `STRATUM_MAX_WAITING` (unset by default): when every worker is at that limit,
+//! let this many requests per worker wait in line, oldest first. Requests beyond
+//! that, or all of them if this is unset, get a 429.
 //!
 //! `STRATUM_STALL_SECONDS` (unset by default): under the semantic strategy, take
 //! a worker out of rotation when it has unfinished requests and has sent no part
@@ -160,6 +165,7 @@ async fn main() -> std::process::ExitCode {
 
     state.max_in_flight_per_worker =
         env_count("STRATUM_MAX_IN_FLIGHT").unwrap_or(DEFAULT_MAX_IN_FLIGHT_PER_WORKER);
+    state.max_waiting_per_worker = env_count("STRATUM_MAX_WAITING").unwrap_or(0);
     if let Some(seconds) = env_count("STRATUM_STALL_SECONDS") {
         if let Some(registry) = &state.worker_registry {
             registry.set_stall_limit(std::time::Duration::from_secs(seconds as u64));

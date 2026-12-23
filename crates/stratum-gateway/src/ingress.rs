@@ -9,8 +9,8 @@
 //!    which internally calls `sla::assign_sla_class`)
 //! 5. Check the rate limiter for that SLA class, reject with 429 if exhausted
 //! 6. Build the `InferenceRequest` proto (signs `replay_key` from raw bytes)
-//! 7. Choose a worker, commit the decision to the event log and dispatch. If
-//!    that worker fails, do the same once more with another worker
+//! 7. Choose a worker, or wait in line for one, commit the decision to the event
+//!    log and dispatch. If that worker fails, do the same once more with another
 //!
 //! # Why raw bytes are read manually, not via Axum's `Json<T>` extractor
 //! `Json<T>` parses and discards the raw bytes in one step. ADR-003 requires
@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -42,6 +42,7 @@ use stratum_router::router::{
 use stratum_router::semantic_router::SemanticRouter;
 use stratum_router::worker_registry::{InFlightGuard, WorkerEntry, WorkerRegistry};
 
+use crate::line::{Line, Place};
 use crate::metrics::{DispatchTimer, Metrics, RequestTimer};
 use crate::proto::{
     seconds_per_token, to_inference_request, to_openai_completion, to_worker_payload,
@@ -187,6 +188,9 @@ pub struct AppState {
     /// Unfinished requests allowed per registered worker. Unused when
     /// `worker_registry` is `None`.
     pub max_in_flight_per_worker: usize,
+    /// Requests that may wait in `line` for each routable worker, when all are busy.
+    pub max_waiting_per_worker: usize,
+    pub line: Arc<Line>,
     /// Held from reading worker load until the new request is counted, so
     /// concurrent requests neither overshoot the limit nor score stale load.
     dispatch_turn: Arc<Mutex<()>>,
@@ -246,6 +250,8 @@ impl AppState {
             workers,
             worker_registry: None,
             max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
+            max_waiting_per_worker: 0,
+            line: Arc::default(),
             dispatch_turn: Arc::default(),
             broken: Arc::new(watch::Sender::new(false)),
             worker_client,
@@ -348,6 +354,8 @@ impl AppState {
             workers: initial_workers,
             worker_registry: Some(registry),
             max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
+            max_waiting_per_worker: 0,
+            line: Arc::default(),
             dispatch_turn: Arc::default(),
             broken: Arc::new(watch::Sender::new(false)),
             worker_client,
@@ -459,6 +467,9 @@ impl From<RouterError> for SelectError {
     }
 }
 
+/// A worker for one request, and what counts the request against it.
+type Selection = Result<(RoutingDecision, Option<InFlightGuard>), SelectError>;
+
 /// Choose a worker, log the decision and count the request against the worker.
 /// Workers in `tried` already failed this request. A second choice is a second
 /// decision in the log, under the same replay key.
@@ -471,12 +482,7 @@ impl From<RouterError> for SelectError {
 /// dependency means routing decisions in the event log currently have no real
 /// causal parent; this is a known simplification, not a correctness claim
 /// about causal chains.
-fn select_worker(
-    state: &AppState,
-    replay_key: &str,
-    prompt: &str,
-    tried: &[String],
-) -> Result<(RoutingDecision, Option<InFlightGuard>), SelectError> {
+fn select_worker(state: &AppState, replay_key: &str, prompt: &str, tried: &[String]) -> Selection {
     let untried = |mut workers: Vec<WorkerSpec>| {
         workers.retain(|w| !tried.contains(&w.worker_id));
         workers
@@ -492,13 +498,83 @@ fn select_worker(
     };
 
     let _turn = state.dispatch_turn.lock().unwrap();
-    let workers = untried(registry.workers_with_capacity(state.max_in_flight_per_worker));
+    let waiting = (state.max_waiting_per_worker > 0).then(|| state.line.len());
+    let workers = untried(registry.free_workers(state.max_in_flight_per_worker, waiting));
     if workers.is_empty() && !untried(registry.routable_workers()).is_empty() {
         return Err(SelectError::AtCapacity);
     }
     let decision = route(&workers)?;
     let in_flight = registry.track_dispatch(&decision.worker.worker_id);
     Ok((decision, in_flight))
+}
+
+/// Run [`select_worker`] on a thread that may block.
+async fn look_for_worker(
+    state: &AppState,
+    replay_key: &str,
+    prompt: &str,
+    tried: &[String],
+) -> Selection {
+    let state = state.clone();
+    let (replay_key, prompt) = (replay_key.to_string(), prompt.to_string());
+    let tried = tried.to_vec();
+    tokio::task::spawn_blocking(move || select_worker(&state, &replay_key, &prompt, &tried))
+        .instrument(tracing::info_span!("route_and_log"))
+        .await
+        // A panic leaves the locks it held unusable, so it is as final as a failed write.
+        .unwrap_or_else(|panic| Err(SelectError::Broken(panic.to_string())))
+}
+
+/// Choose a worker. If every worker is busy, wait in line for the next free one,
+/// and add that time to `worker_time`.
+async fn next_worker(
+    state: &AppState,
+    arrival: u64,
+    replay_key: &str,
+    prompt: &str,
+    tried: &[String],
+    worker_time: &mut Duration,
+) -> Selection {
+    let Some(registry) = &state.worker_registry else {
+        return look_for_worker(state, replay_key, prompt, tried).await;
+    };
+    let started = Instant::now();
+    let mut place: Option<Place> = None;
+    loop {
+        // Asked for before looking, so that no change in between is missed.
+        let (freed, moved) = (registry.next_change(), state.line.next_move());
+        let is_my_turn = match &place {
+            Some(place) => place.is_first(),
+            None => state.line.is_empty(),
+        };
+        if is_my_turn {
+            let waited = started.elapsed();
+            let selection = look_for_worker(state, replay_key, prompt, tried).await;
+            if !matches!(selection, Err(SelectError::AtCapacity)) {
+                if place.is_some() {
+                    *worker_time += waited;
+                }
+                return selection;
+            }
+        }
+        if place.is_none() {
+            let limit = match state.max_waiting_per_worker {
+                0 => 0,
+                // It has lost a worker, so it was accepted long ago.
+                _ if !tried.is_empty() => usize::MAX,
+                waiting => waiting * registry.routable_workers().len(),
+            };
+            let joined = state.line.join(arrival, limit);
+            place = Some(joined.ok_or(SelectError::AtCapacity)?);
+            continue;
+        }
+        tokio::select! {
+            () = freed => {}
+            () = moved => {}
+            // Time alone can also make another worker the better one.
+            () = tokio::time::sleep(PROBE_INTERVAL) => {}
+        }
+    }
 }
 
 /// A refusal that tells the client when to try again, in whole seconds and
@@ -758,26 +834,25 @@ async fn complete_chat(
     let prompt_text = &inference_request.prompt;
 
     let worker_payload = to_worker_payload(&parsed);
+    let arrival = state.line.arrive();
     let mut tried: Vec<String> = Vec::new();
     let mut last_failure = None;
     let (routing_decision, result) = loop {
+        let selection = next_worker(
+            state,
+            arrival,
+            &inference_request.replay_key,
+            prompt_text,
+            &tried,
+            worker_time,
+        )
+        .await;
         // The guard lives until the call ends, so a disconnected client is
         // uncounted too.
-        let selection = {
-            let state = state.clone();
-            let replay_key = inference_request.replay_key.clone();
-            let (prompt, tried) = (prompt_text.clone(), tried.clone());
-            tokio::task::spawn_blocking(move || select_worker(&state, &replay_key, &prompt, &tried))
-                .instrument(tracing::info_span!("route_and_log"))
-                .await
-        };
-        // A panic leaves the locks it held unusable, so it is as final as a failed write.
-        let selection =
-            selection.unwrap_or_else(|panic| Err(SelectError::Broken(panic.to_string())));
         let (routing_decision, in_flight) = match selection {
             Ok(selected) => selected,
             Err(SelectError::AtCapacity) => {
-                tracing::warn!("request rejected: every worker is at its in-flight limit");
+                tracing::warn!("request rejected: every worker is busy and the line is full");
                 let registry = state.worker_registry.as_ref();
                 return refuse(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -912,7 +987,9 @@ async fn complete_chat(
 async fn render_metrics(State(state): State<AppState>) -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)],
-        state.metrics.render(state.worker_registry.as_deref()),
+        state
+            .metrics
+            .render(state.worker_registry.as_deref(), state.line.len()),
     )
 }
 
@@ -1601,6 +1678,76 @@ mod tests {
         );
         assert_eq!(reply["worker_response"]["eval_count"], 3);
         assert_eq!(reply["routed_to_worker"], "worker-0");
+    }
+
+    #[tokio::test]
+    async fn waiting_requests_are_served_oldest_first() {
+        use stratum_router::worker_registry::WorkerHealth;
+
+        // Each worker reports what it gets and answers once it has a permit.
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        let paced_worker = |name: &'static str| {
+            let (sent, permits) = (sent.clone(), Arc::clone(&permits));
+            start_worker(Router::new().route(
+                "/api/generate",
+                post(move |Json(request): Json<serde_json::Value>| async move {
+                    let prompt = request["prompt"].as_str().expect("prompt").to_string();
+                    sent.send((name, prompt)).expect("test is running");
+                    permits.acquire().await.expect("open").forget();
+                    r#"{"response":"hello","done":true}"#
+                }),
+            ))
+        };
+        let (first, second) = (paced_worker("worker-0"), paced_worker("worker-1"));
+        let mut state = two_worker_state(first.await, second.await);
+        state.max_in_flight_per_worker = 1;
+        state.max_waiting_per_worker = 1;
+        let send = |prompt: &str| {
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": prompt}]});
+            let request = json_request(&body.to_string(), None);
+            tokio::spawn(build_router(state.clone()).oneshot(request))
+        };
+        let line_reaches = |length| {
+            let line = Arc::clone(&state.line);
+            async move {
+                while line.len() != length {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        };
+        let mut next = async || received.recv().await.expect("worker is running");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let first = send("first");
+            assert_eq!(next().await, ("worker-0", "first".into()));
+            let second = send("second");
+            assert_eq!(next().await, ("worker-1", "second".into()));
+            let third = send("third");
+            line_reaches(1).await;
+            let left = send("left");
+            line_reaches(2).await;
+            let refused = send("refused").await.expect("task").expect("response");
+            assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+            left.abort();
+            line_reaches(1).await;
+
+            // The first request loses its worker. It is older than the one in line.
+            let registry = state.worker_registry.as_ref().expect("registry");
+            registry.set_health("worker-0", WorkerHealth::Unavailable);
+            line_reaches(2).await;
+            permits.add_permits(1);
+            assert_eq!(next().await, ("worker-1", "first".into()));
+            permits.add_permits(1);
+            assert_eq!(next().await, ("worker-1", "third".into()));
+            permits.add_permits(1);
+            for request in [first, second, third] {
+                let response = request.await.expect("task").expect("response");
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        })
+        .await
+        .expect("nobody waits for ever");
     }
 
     #[tokio::test]

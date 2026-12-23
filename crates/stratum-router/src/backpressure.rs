@@ -24,7 +24,7 @@
 //! how many requests per second enter STRATUM at all.
 //! These buckets are a second rate limit, checked per class before routing.
 //! Neither one bounds concurrency. The gateway caps unfinished requests per
-//! worker separately, see `WorkerRegistry::workers_with_capacity`.
+//! worker separately, see `WorkerRegistry::free_workers`.
 
 use std::sync::Mutex;
 use std::time::Instant;

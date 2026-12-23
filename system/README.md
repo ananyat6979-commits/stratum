@@ -103,6 +103,7 @@ Restart one part at a time, and wait until it is healthy before the next one.
 | `WORKER_QUEUE` | 2, or 12 with stand-ins | Questions per worker that may wait in the gateway before it refuses |
 | `STALL_SECONDS` | 50, or 3 with stand-ins | A worker with unfinished calls that sends no part of an answer for this long is taken out of service. Must exceed the longest time to a first word |
 | `ACTIVE_QUERIES` | 4, or 16 with stand-ins | Questions each of DocMind's two server processes works on before it refuses |
+| `WARM_UP` | empty | A question that each worker answers before it counts as healthy. On a GPU, give it one as long as a real question: the driver compiles the GPU programs during the first answer, which took about a minute on a T4 after the model had been loaded |
 | `WORKER_THREADS` | 2 | Threads per model server. More than its cores makes it nearly stop |
 | `WORKER_0_CPUS`, `WORKER_1_CPUS` | `0,1` and `2,3` | Cores of each model server |
 | `QUERY_TIMEOUT_SECONDS` | 170, or 30 with stand-ins | Longest a question may take |

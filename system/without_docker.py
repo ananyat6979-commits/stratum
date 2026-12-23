@@ -19,6 +19,7 @@ Python environment in STRATUM_SYSTEM_DIR/docmind.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -166,10 +167,22 @@ class Service:
         send(signal.SIGKILL, members)
 
     def is_healthy(self) -> bool:
-        kind, *test = self.settings["healthcheck"]["test"]
+        check = self.settings["healthcheck"]
+        kind, *test = check["test"]
         test = ["sh", "-c", *test] if kind == "CMD-SHELL" else test
-        check = subprocess.run(test, env=self.environment(), capture_output=True, cwd="/")
-        return check.returncode == 0
+        limit = int(check["timeout"][:-1]) * {"s": 1, "m": 60}[check["timeout"][-1]]
+        quiet = subprocess.DEVNULL
+        with (
+            (ROOT / "run" / f"{self.name}.check").open("w") as lock,
+            contextlib.suppress(subprocess.TimeoutExpired),
+        ):
+            # One check at a time, as in Docker. A second one would find the model in
+            # `ollama ps` while the first still waits for its answer.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            env = self.environment()
+            done = subprocess.run(test, env=env, cwd="/", stdout=quiet, stderr=quiet, timeout=limit)
+            return done.returncode == 0
+        return False
 
     def wait(self) -> None:
         deadline = time.monotonic() + START_SECONDS

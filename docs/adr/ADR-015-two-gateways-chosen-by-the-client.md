@@ -5,7 +5,7 @@
 
 ## Context
 
-Workers had a spare, but the gateway in front of them did not. When it stopped, every question failed. It can also stop working without stopping: after one failed write, for example on a full disk, the event log's storage engine refuses every later write until the file is reopened, and a gateway that cannot log a choice must not dispatch it.
+Workers had a spare, but the gateway in front of them did not. When it stopped, every question failed. It can also stop working without stopping: after one failed write, for example on a full disk, the event log's storage engine refuses every later write until the file is reopened, and no answer may leave before its choice is in the log.
 
 ## Decision
 

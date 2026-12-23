@@ -2,8 +2,8 @@ name: System
 
 # Builds DocMind and the gateway, starts everything with one command, and breaks
 # four parts of it while questions arrive. A missed service target fails the
-# check. The full measurement takes over an hour, so it runs only when asked for
-# from the Actions tab.
+# check. The full measurement takes about two hours, so it runs only when asked
+# for from the Actions tab.
 on:
   pull_request:
     branches: [main]
@@ -43,7 +43,7 @@ jobs:
     if: github.event_name != 'pull_request'
     name: Measure (${{ matrix.mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -58,7 +58,7 @@ jobs:
             rates: 0.02 0.04 0.06 0.08
             step_seconds: 300
             capacity: 0.06
-            faults: --only worker_stopped worker_frozen worker_hung gateway_stopped overload
+            faults: --only worker_stopped worker_frozen worker_slow worker_hung gateway_stopped gateway_frozen overload
     env:
       COMPOSE_FILE: ${{ matrix.files }}
     steps:

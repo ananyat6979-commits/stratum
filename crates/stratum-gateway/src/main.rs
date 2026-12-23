@@ -2,7 +2,9 @@
 //!
 //! Binds the Axum router built in `ingress.rs` to a TCP listener and
 //! serves it. There is no config file. `GET /health` answers while the process
-//! runs, and a termination signal lets requests in progress finish.
+//! runs, and a termination signal lets requests in progress finish. If the event
+//! log can no longer be written, the process stops by itself in the same way, so
+//! that whatever supervises it starts it again and reopens the log.
 //! `stratum-gateway healthcheck` asks a gateway on this machine whether it is up.
 //!
 //! # Configuration via environment variables
@@ -151,6 +153,7 @@ async fn main() -> std::process::ExitCode {
     state.max_in_flight_per_worker =
         env_count("STRATUM_MAX_IN_FLIGHT", DEFAULT_MAX_IN_FLIGHT_PER_WORKER);
 
+    let mut broken = state.broken.subscribe();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr.as_str())
         .await
@@ -163,8 +166,15 @@ async fn main() -> std::process::ExitCode {
     println!(
         r#"       -d '{{"model":"phi3:mini","messages":[{{"role":"user","content":"hello"}}],"max_tokens":50}}'"#
     );
+    let mut stop_when_broken = broken.clone();
+    let stop = async move {
+        tokio::select! {
+            () = termination() => {}
+            _ = stop_when_broken.wait_for(|broken| *broken) => {}
+        }
+    };
     axum::serve(listener, app)
-        .with_graceful_shutdown(termination())
+        .with_graceful_shutdown(stop)
         .await
         .expect("server error");
     if let Some(exporter) = trace_exporter {
@@ -172,6 +182,9 @@ async fn main() -> std::process::ExitCode {
         if let Err(e) = exporter.shutdown() {
             eprintln!("could not flush traces: {e}");
         }
+    }
+    if *broken.borrow_and_update() {
+        return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
 }

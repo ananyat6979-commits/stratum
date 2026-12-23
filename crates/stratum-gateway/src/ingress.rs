@@ -28,6 +28,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::json;
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use stratum_replay::event_log::AppendOnlyEventLog;
@@ -153,6 +154,10 @@ pub struct AppState {
     /// Held from reading worker load until the new request is counted, so
     /// concurrent requests neither overshoot the limit nor score stale load.
     dispatch_turn: Arc<Mutex<()>>,
+    /// Turns true when no more workers can be chosen. A failed log write is
+    /// enough, because the log's storage engine then refuses every later write
+    /// until it is reopened. The process should stop, so that it is restarted.
+    pub broken: Arc<watch::Sender<bool>>,
     /// HTTP client used to dispatch requests to the routed worker.
     /// Constructed once and cloned (reqwest::Client is internally
     /// Arc-wrapped, so cloning is cheap) rather than built per-request,
@@ -206,6 +211,7 @@ impl AppState {
             worker_registry: None,
             max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
             dispatch_turn: Arc::default(),
+            broken: Arc::new(watch::Sender::new(false)),
             worker_client,
             metrics: Arc::default(),
         }
@@ -307,6 +313,7 @@ impl AppState {
             worker_registry: Some(registry),
             max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
             dispatch_turn: Arc::default(),
+            broken: Arc::new(watch::Sender::new(false)),
             worker_client,
             metrics: Arc::default(),
         }
@@ -397,7 +404,18 @@ fn is_worker_fault(status: StatusCode) -> bool {
 enum SelectError {
     /// Workers are healthy, but each one is at its in-flight limit.
     AtCapacity,
-    Routing(RouterError),
+    NoWorkers,
+    /// No worker can be chosen until the gateway restarts, see [`AppState::broken`].
+    Broken(String),
+}
+
+impl From<RouterError> for SelectError {
+    fn from(error: RouterError) -> Self {
+        match error {
+            RouterError::NoWorkersAvailable => Self::NoWorkers,
+            RouterError::EventLog(e) => Self::Broken(format!("event log error: {e}")),
+        }
+    }
 }
 
 /// Choose a worker, log the decision and count the request against the worker.
@@ -426,7 +444,6 @@ fn select_worker(
         let router = state.router.as_ref();
         route_and_log(router, replay_key, prompt, 0u128, workers, &state.event_log)
             .map(|(decision, _event)| decision)
-            .map_err(SelectError::Routing)
     };
     let Some(registry) = &state.worker_registry else {
         return Ok((route(&untried(state.workers.clone()))?, None));
@@ -679,28 +696,38 @@ async fn complete_chat(
                 .instrument(tracing::info_span!("route_and_log"))
                 .await
         };
-        let (routing_decision, _in_flight) =
-            match selection.expect("worker selection must not panic") {
-                Ok(selected) => selected,
-                Err(SelectError::AtCapacity) => {
-                    tracing::warn!("request rejected: every worker is at its in-flight limit");
-                    return refuse(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        json!({ "error": "every worker is at its in-flight limit" }),
-                    );
+        // A panic leaves the locks it held unusable, so it is as final as a failed write.
+        let selection =
+            selection.unwrap_or_else(|panic| Err(SelectError::Broken(panic.to_string())));
+        let (routing_decision, _in_flight) = match selection {
+            Ok(selected) => selected,
+            Err(SelectError::AtCapacity) => {
+                tracing::warn!("request rejected: every worker is at its in-flight limit");
+                return refuse(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({ "error": "every worker is at its in-flight limit" }),
+                );
+            }
+            Err(SelectError::NoWorkers) => {
+                // With nobody left to ask, the first failure says more.
+                if let Some(failure) = last_failure {
+                    break failure;
                 }
-                Err(SelectError::Routing(e)) => {
-                    // With nobody left to ask, the first failure says more.
-                    if let Some(failure) = last_failure {
-                        break failure;
-                    }
-                    tracing::warn!(error = %e, "routing failed");
-                    return refuse(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({ "error": format!("routing failed: {e}") }),
-                    );
-                }
-            };
+                tracing::warn!("routing failed: no worker is available");
+                return refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": "routing failed: no workers available for routing" }),
+                );
+            }
+            Err(SelectError::Broken(e)) => {
+                tracing::error!(error = %e, "no worker can be chosen until the gateway restarts");
+                state.broken.send_replace(true);
+                return refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": format!("routing failed: {e}") }),
+                );
+            }
+        };
 
         let worker = &routing_decision.worker;
         let timer = DispatchTimer::start(&state.metrics, &worker.worker_id);
@@ -1364,6 +1391,21 @@ mod tests {
         // The second choice also takes a turn in the rotation, so each request
         // meets the dead worker first and leaves two decisions.
         assert_eq!(state.event_log.len().expect("log length"), 8);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_cannot_log_refuses_and_asks_for_a_restart() {
+        let state = two_worker_state(healthy_worker().await, healthy_worker().await);
+        // One more event fits. After it, timestamps start again and writes fail.
+        state.event_log.clock.update(u64::MAX - 1);
+        let mut broken = state.broken.subscribe();
+        for expected in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(!*broken.borrow_and_update());
+            let app = build_router(state.clone());
+            let response = app.oneshot(json_request(HELLO, None)).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        assert!(*broken.borrow_and_update());
     }
 
     #[tokio::test]

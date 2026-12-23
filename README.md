@@ -90,10 +90,10 @@ On Windows, or with a real Ollama worker, follow the [setup guide](docs/runbooks
 
 ## Limits
 
-- Scored routing is the default, but it needs the cache oracle running. Until the oracle has taken five measurements, about 75 seconds, the gateway picks the worker with the fewest unfinished requests.
+- Scored routing is the default, but it needs the cache oracle running. Until the oracle has taken five measurements, about 75 seconds, the gateway picks the worker with the shortest expected wait.
 - Two of the four score inputs, predicted latency and service class, are still [constants](services/cache-oracle/src/stratum_oracle/api.py). The weights are fixed, and the LinUCB learner in the router crate is not connected.
 - Prompt matching works on 64-byte blocks, so a prompt shorter than that never matches. The gateway cannot see when a worker drops something from its cache.
-- There is one gateway with no standby. A worker that slows down without stopping stays in service.
+- Several gateways can share the same workers, but they do not see each other's load, so a client should use one at a time.
 - The gateway listens on loopback unless `STRATUM_BIND_ADDRESS` says otherwise, and does not validate tokens.
 - [Scope](docs/SCOPE.md) lists what is deferred.
 

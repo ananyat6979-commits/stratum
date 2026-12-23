@@ -20,8 +20,8 @@ removal list and reasoning.
 
 | Component | What it actually does | Evidence |
 |---|---|---|
-| `stratum-gateway` | HTTP gateway with service classes, rate limiting, generation limits, worker probes, one retry on another worker, metrics and traces. | [Ingress tests](../crates/stratum-gateway/src/ingress.rs) cover rejected requests, failed dispatch, malformed success bodies and recovery. |
-| [`system/`](../system) | DocMind, the gateway, two workers, PostgreSQL and telemetry started together, with load and failure tests. One machine, no redundancy above the workers. | [System workflow](../.github/workflows/system.yml) |
+| `stratum-gateway` | HTTP gateway with service classes, rate limiting, generation limits, worker probes, removal of hung workers, one retry on another worker, metrics and traces. | [Ingress tests](../crates/stratum-gateway/src/ingress.rs) cover rejected requests, failed dispatch, malformed success bodies and recovery. |
+| [`system/`](../system) | DocMind, two gateways, two workers, PostgreSQL and telemetry started together, with load and failure tests. One machine, one copy of the API and the database. | [System workflow](../.github/workflows/system.yml) |
 | `stratum-router` | Round-robin and semantic strategies, stable registry order and per-worker signals. | [Router tests](../crates/stratum-router/src) and [the cross-language fixture](../ARCHITECTURE.md#reproduce-snapshot-coverage-locally). |
 | `stratum-replay` event log | Ordered redb records, clock recovery on reopen, range queries and streamed export. | [Storage tests](../crates/stratum-replay/src/event_log.rs) |
 | `stratum-replay` replay test | Matches the round-robin sequence given the same initial counter, ordered workers and call order. | [Replay tests](../crates/stratum-replay/tests/replay_determinism.rs) |

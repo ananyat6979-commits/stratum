@@ -195,7 +195,7 @@
       "id": 4,
       "type": "stat",
       "title": "Workers available",
-      "description": "Workers the gateway may send questions to right now.",
+      "description": "Workers that every running gateway may send questions to right now.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -214,7 +214,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(stratum_worker_routable)",
+          "expr": "sum(min by (worker) (stratum_worker_routable))",
           "legendFormat": "",
           "instant": true,
           "range": false
@@ -572,7 +572,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (worker, outcome) (rate(stratum_worker_dispatches_total{outcome!=\"completed\"}[1m]))",
+          "expr": "sum by (worker, outcome) (rate(stratum_worker_dispatches_total{outcome!=\"completed\"}[1m])) and sum by (worker, outcome) (rate(stratum_worker_dispatches_total{outcome!=\"completed\"}[$__range] @ end())) > 0",
           "legendFormat": "{{worker}} {{outcome}}"
         }
       ],
@@ -589,7 +589,8 @@
             "showPoints": "never",
             "spanNulls": false,
             "axisSoftMin": 0
-          }
+          },
+          "noValue": "No call was lost"
         },
         "overrides": [
           {
@@ -638,8 +639,8 @@
     {
       "id": 9,
       "type": "state-timeline",
-      "title": "Worker availability",
-      "description": "The gateway probes each worker every two seconds.",
+      "title": "Availability",
+      "description": "A worker is away while any running gateway has taken it out of service. A gateway is away while its metrics cannot be read.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -649,7 +650,7 @@
         "x": 0,
         "y": 20,
         "w": 24,
-        "h": 5
+        "h": 7
       },
       "targets": [
         {
@@ -658,8 +659,17 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "stratum_worker_routable",
+          "expr": "min by (worker) (stratum_worker_routable)",
           "legendFormat": "{{worker}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_replace(up{job=\"stratum-gateway\"}, \"gateway\", \"$1\", \"instance\", \"(.*):.*\")",
+          "legendFormat": "{{gateway}}"
         }
       ],
       "fieldConfig": {
@@ -705,6 +715,60 @@
     },
     {
       "id": 10,
+      "type": "state-timeline",
+      "title": "Alerts",
+      "description": "When each alert from alerts.yaml was firing.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "interval": "10s",
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 24,
+        "h": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (alertname, worker, instance) (ALERTS{alertstate=\"firing\"})",
+          "legendFormat": "{{alertname}} {{worker}}{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#dc3c3d"
+          },
+          "custom": {
+            "fillOpacity": 80,
+            "lineWidth": 0
+          },
+          "noValue": "No alert was firing"
+        },
+        "overrides": []
+      },
+      "options": {
+        "showValue": "never",
+        "rowHeight": 0.7,
+        "mergeValues": true,
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      }
+    },
+    {
+      "id": 11,
       "type": "table",
       "title": "Recent questions slower than two seconds",
       "description": "Open a trace to see which step took the time.",
@@ -714,7 +778,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 25,
+        "y": 32,
         "w": 24,
         "h": 8
       },

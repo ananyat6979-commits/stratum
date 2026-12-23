@@ -7,13 +7,19 @@
 
 name: stratum-docmind
 
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 20m, max-file: "3"}
+
 x-docmind: &docmind
+  logging: *logging
   image: ${DOCMIND_IMAGE:-docmind:system}
   build:
-    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#5108f65fc7222db3fd8add85ac88dd3259463ad5}
+    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#97ff8f78940e717d0c3fd5ef5dca5fc179713a57}
 
 x-worker: &worker
   image: ollama/ollama:0.40.25
+  logging: *logging
   environment: &worker-environment
     OLLAMA_MODELS: /models
     # A question plus five passages does not fit the 4096 token default safely.
@@ -27,6 +33,33 @@ x-worker: &worker
     model: {condition: service_completed_successfully}
   healthcheck:
     test: [CMD, ollama, list]
+    interval: 5s
+    timeout: 5s
+    retries: 20
+
+x-gateway: &gateway
+  image: stratum-gateway:system
+  logging: *logging
+  build:
+    context: ..
+    dockerfile: system/gateway.Dockerfile
+  environment: &gateway-environment
+    STRATUM_BIND_ADDRESS: 0.0.0.0
+    STRATUM_WORKER_0_URL: http://worker-0:11434
+    STRATUM_WORKER_1_URL: http://worker-1:11434
+    # Unfinished calls per worker. One answer takes about 25 s on four cores,
+    # so a longer queue would only make questions time out.
+    STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-3}
+    # Longer than any answer takes here, and short enough to still try the other worker.
+    STRATUM_STALL_SECONDS: ${STALL_SECONDS:-60}
+    STRATUM_EVENT_LOG_PATH: /data/events.redb
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4318
+    RUST_LOG: ${GATEWAY_LOG:-warn,stratum_gateway=info}
+  restart: unless-stopped
+  # Time to finish the answers in progress before the container is killed.
+  stop_grace_period: 2m
+  healthcheck:
+    test: [CMD, /usr/local/bin/stratum-gateway, healthcheck]
     interval: 5s
     timeout: 5s
     retries: 20
@@ -56,32 +89,23 @@ services:
     cpuset: ${WORKER_1_CPUS:-2,3}
     ports: ["127.0.0.1:9001:11434"]
 
-  gateway:
-    image: stratum-gateway:system
-    build:
-      context: ..
-      dockerfile: system/gateway.Dockerfile
-    environment:
-      STRATUM_BIND_ADDRESS: 0.0.0.0
-      STRATUM_WORKER_0_URL: http://worker-0:11434
-      STRATUM_WORKER_1_URL: http://worker-1:11434
-      # Unfinished calls per worker. One answer takes about 15 s on a laptop CPU,
-      # so a longer queue would only make questions time out.
-      STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-3}
-      STRATUM_EVENT_LOG_PATH: /data/events.redb
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4318
-      RUST_LOG: ${GATEWAY_LOG:-warn,stratum_gateway=info}
+  # DocMind uses the first gateway and turns to the second when it is lost. One at
+  # a time, because each gateway counts only its own calls to a worker.
+  gateway-0:
+    <<: *gateway
+    environment: {<<: *gateway-environment, STRATUM_NODE_ID: gateway-0}
     volumes: [gateway-data:/data]
     ports: ["127.0.0.1:8080:8080"]
-    restart: unless-stopped
-    healthcheck:
-      test: [CMD, /usr/local/bin/stratum-gateway, healthcheck]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+
+  gateway-1:
+    <<: *gateway
+    environment: {<<: *gateway-environment, STRATUM_NODE_ID: gateway-1}
+    volumes: [gateway-1-data:/data]
+    ports: ["127.0.0.1:8081:8080"]
 
   postgres:
     image: pgvector/pgvector:0.8.7-pg17-trixie
+    logging: *logging
     environment:
       POSTGRES_DB: docmind
       POSTGRES_PASSWORD: local-admin-password
@@ -110,10 +134,10 @@ services:
       DOCMIND_DATABASE_URL: postgresql://docmind_runtime:local-runtime-password-only@postgres:5432/docmind
       DOCMIND_CREDENTIALS_FILE: /system/credentials.json
       DOCMIND_LLM_PROVIDER: gateway
-      DOCMIND_GATEWAY_URL: http://gateway:8080
+      DOCMIND_GATEWAY_URL: ${GATEWAY_URLS:-http://gateway-0:8080,http://gateway-1:8080}
       DOCMIND_GATEWAY_TOKEN: ia-docmind
       DOCMIND_LLM_MODEL: ${MODEL:-qwen2.5:0.5b}
-      # Below the gateway's own limit of 120 s per worker call.
+      # Below the gateways' own limit of 120 s per worker call.
       DOCMIND_QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-110}
       # Per server process, of which there are two. About what the workers accept, so
       # that questions are refused here, before any search work is spent on them.
@@ -130,9 +154,11 @@ services:
       - ./credentials.json:/system/credentials.json:ro
     ports: ["127.0.0.1:8000:8000"]
     restart: unless-stopped
+    stop_grace_period: 2m
     depends_on:
       migrate: {condition: service_completed_successfully}
-      gateway: {condition: service_healthy}
+      gateway-0: {condition: service_healthy}
+      gateway-1: {condition: service_healthy}
       worker-0: {condition: service_healthy}
       worker-1: {condition: service_healthy}
     healthcheck:
@@ -159,19 +185,24 @@ services:
       DOCMIND_API_URL: http://api:8000
       DOCMIND_HOME: /tmp/docmind
     ports: ["127.0.0.1:8501:8501"]
+    restart: unless-stopped
     depends_on:
       library: {condition: service_completed_successfully}
 
   telemetry:
     image: grafana/otel-lgtm:0.32.1
+    logging: *logging
     volumes:
       - ./telemetry/prometheus.yaml:/otel-lgtm/prometheus.yaml:ro
+      - ./telemetry/alerts.yaml:/otel-lgtm/alerts.yaml:ro
       - ./telemetry/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/system.yaml:ro
       - ./telemetry/dashboard.json:/system/dashboard.json:ro
     ports: ["127.0.0.1:3000:3000"]
+    restart: unless-stopped
 
 volumes:
   models:
   gateway-data:
+  gateway-1-data:
   postgres-data:
   docmind-data:

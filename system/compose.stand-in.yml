@@ -21,9 +21,11 @@ services:
     image: python:3.13-alpine
     entrypoint: ["true"]
     command: []
-  gateway:
+  gateway-0: &gateway
     environment:
       STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-16}
+      STRATUM_STALL_SECONDS: ${STALL_SECONDS:-10}
+  gateway-1: *gateway
   api:
     environment:
       DOCMIND_QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-30}

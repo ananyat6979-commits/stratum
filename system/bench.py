@@ -376,7 +376,7 @@ def environment(compose: list[str], mode: str) -> dict[str, Any]:
         "model": images["api"]["environment"]["DOCMIND_LLM_MODEL"] if mode == "model" else None,
         "worker_command": images["worker-0"].get("command"),
         "worker_environment": images["worker-0"].get("environment"),
-        "gateway_environment": images["gateway"]["environment"],
+        "gateway_environment": images["gateway-0"]["environment"],
         "cpu": cpu,
         "cpu_count": os.cpu_count(),
         "memory_gb": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9, 1)

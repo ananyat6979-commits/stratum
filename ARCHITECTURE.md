@@ -33,7 +33,7 @@ flowchart LR
 
 ## Failure boundaries and operating assumptions
 
-- The gateway listens on loopback. An OpenAI-style request becomes a flat prompt. Message roles are not preserved. The gateway sends a non-streaming generation request and returns a Stratum envelope.
+- The gateway listens on loopback. The system messages of an OpenAI-style request go to the worker apart from the others, which become one flat prompt. The gateway reads the worker's answer in parts and returns it whole.
 - A positive token limit is forwarded as `options.num_predict`. The default is 256. A completed response needs a string `response`, boolean `done` set to true and no worker error. An invalid completion returns 502 without learning a successful prompt outcome.
 - Three consecutive failures degrade a worker. A subsequent success clears that state. Ten failures, two silent probes in a row or a stall remove it from dispatch. The gateway probes every worker every two seconds, and readmits a removed one as degraded once it generates a token. A lost request is tried once on another worker. Client errors such as an unknown model do not count as failures. [Failover decision](docs/adr/ADR-014-failover-and-worker-probes.md)
 - The router scores in-flight requests as load and rotates between equal workers. Each service class has its own admission budget, and an exhausted class receives 429.

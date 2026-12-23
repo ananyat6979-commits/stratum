@@ -50,8 +50,8 @@ x-gateway: &gateway
     # Unfinished calls per worker. One answer takes about 25 s on four cores,
     # so a longer queue would only make questions time out.
     STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-3}
-    # Longer than any answer takes here, and short enough to still try the other worker.
-    STRATUM_STALL_SECONDS: ${STALL_SECONDS:-60}
+    # A worker says nothing while it reads the passages, which takes 10 to 25 s here.
+    STRATUM_STALL_SECONDS: ${STALL_SECONDS:-50}
     STRATUM_EVENT_LOG_PATH: /data/events.redb
     # About half a gigabyte. Without a limit the log grows until the disk is full.
     STRATUM_EVENT_LOG_MAX_EVENTS: 1000000

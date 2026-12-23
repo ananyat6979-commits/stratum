@@ -50,9 +50,10 @@
 //! worker under the semantic strategy. Requests beyond it get a 429.
 //!
 //! `STRATUM_STALL_SECONDS` (unset by default): under the semantic strategy, take
-//! a worker out of rotation when it has unfinished requests and has completed
-//! none for this long. It must exceed the longest answer you expect, which only
-//! the operator knows.
+//! a worker out of rotation when it has unfinished requests and has sent no part
+//! of any answer for this long. A worker is silent while it reads a prompt, so
+//! this must exceed the longest time to a first token, which only the operator
+//! knows.
 //!
 //! `STRATUM_EVENT_LOG_MAX_EVENTS` (unset by default): keep only this many events,
 //! dropping the oldest, so that the log cannot fill the disk. A replay can then

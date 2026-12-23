@@ -110,7 +110,7 @@ pub fn to_worker_payload(parsed: &OpenAiCompatRequest) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "model": parsed.model,
         "prompt": join(false),
-        "stream": false,
+        "stream": true,
         "options": options,
     });
     let system = join(true);
@@ -236,7 +236,7 @@ mod tests {
                 "model": "m",
                 "system": "rules",
                 "prompt": "question",
-                "stream": false,
+                "stream": true,
                 "options": { "num_predict": 9, "temperature": 0.0, "stop": ["END"] },
             })
         );

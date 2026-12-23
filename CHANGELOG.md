@@ -30,9 +30,9 @@ Stratum has no tagged release yet. Entries are grouped by date.
 - `system/`: DocMind answering questions through one of two gateways, with load and failure tests that check fixed targets, a dashboard and alerts.
 - Prometheus metrics at `/metrics`, and OpenTelemetry traces that continue the caller's trace.
 - `Retry-After` on every 429 and 503. When every worker is full, it is the usual length of a call.
-- `STRATUM_STALL_SECONDS`, the longest time a worker may hold unfinished requests without completing one.
+- `STRATUM_STALL_SECONDS`, the longest time a worker may hold unfinished requests without sending a part of an answer.
 - `STRATUM_EVENT_LOG_MAX_EVENTS`, to keep only the latest events. Without it the event log grows until the disk is full.
-- A metric for the time to choose a worker and log the choice, `stratum_decision_seconds`.
+- Metrics for the time to choose a worker and log the choice, and for the time to a first token.
 - A two-backend routing experiment with a pilot, a fixed sample size, and a Kaggle notebook for two T4 GPUs.
 - `STRATUM_PREFIX_BLOCKS` sets how many prompt blocks the router remembers per worker.
 - A limit on unfinished requests per worker, `STRATUM_MAX_IN_FLIGHT`.

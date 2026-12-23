@@ -17,7 +17,7 @@ I sent eight conversations through two workers, one request at a time and in ran
 
 Round-robin alternates workers, so a conversation often lands on one that has not seen it. The scored strategy, called `semantic` in the code, compares the start of each prompt with what every worker recently completed and prefers the longest match. It also counts unfinished requests and memory pressure.
 
-The workers here were stubs that return a fixed reply, so the figure shows where requests went and nothing about speed. I have no measurement yet that the scored strategy makes anything faster. [Rows](docs/figures/conversations.json) · [Script](benchmarks/harness/conversation_routing.py) · [Matching rule](docs/adr/ADR-013-prefix-block-matching.md)
+The workers here were stubs that return a fixed reply, so the figure shows where requests went and nothing about speed. A [separate run on two GPUs](benchmarks/results/two_backends_2026-12-23) measured speed: with long shared beginnings, the scored strategy cut mean latency by 22% against round robin, and with none it made no difference. [Rows](docs/figures/conversations.json) · [Script](benchmarks/harness/conversation_routing.py) · [Matching rule](docs/adr/ADR-013-prefix-block-matching.md)
 
 ## Try it without a model
 

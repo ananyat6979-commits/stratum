@@ -1,80 +1,80 @@
 Measurements that the result files do not hold, taken from the log of the run that produced them:
-https://github.com/ananyat6979-commits/Stratum/actions/runs/51311043809
+https://github.com/ananyat6979-commits/Stratum/actions/runs/51335752445
 
 RESTART OF DOCMIND'S API, in seconds. "Cold" means that Linux had to read all files from disk again.
 run   version  files    ready after  question 1  question 2  question 3
-7     first    cached          1.16        6.18        0.59        0.60
-7     first    cold            0.22        7.12        0.60        6.44
-7     now      cached          8.86        0.57        0.54        0.79
-7     now      cold            9.81        0.58        0.74        0.54
-8     first    cached          1.88        9.03        0.64        8.84
-8     first    cold            0.27       11.27        0.63        0.63
-8     now      cached         14.12        0.94        0.60        0.57
-8     now      cold           14.98        0.82        0.57        0.56
-9     first    cached          1.67        8.36        0.63        0.62
-9     first    cold            0.26       10.83        0.64        0.63
-9     now      cached         12.27        0.60        0.56        0.89
-9     now      cold           13.86        0.90        0.56        0.56
+7     first    cached          1.17        7.14        0.60        0.59
+7     first    cold            0.20        9.42        0.60        0.60
+7     now      cached         10.11        0.57        0.55        0.55
+7     now      cold           11.47        0.60        0.55        0.55
+8     first    cached          1.19        7.27        0.60        7.28
+8     first    cold            0.45       10.43        0.72        0.60
+8     now      cached         10.67        0.59        0.56        0.56
+8     now      cold           12.46        0.89        0.58        0.55
+9     first    cached          1.39        7.40        0.61        0.60
+9     first    cold            0.28       10.93        0.61        0.61
+9     now      cached         11.37        0.88        0.69        0.55
+9     now      cold           22.28        1.05        0.58        0.56
 
 DISK. How long one 4 KB write took to reach the disk, tried once a second during the whole job, in ms.
 run                          version   writes     p50     p95     p99     max  over 25 ms
-7                            first       1596     0.1     0.9     6.4     105        0.4%
-7                            now         1362     0.1     0.2     2.9      98        0.1%
-8                            first       1660     0.2     1.0    44.1     240        1.6%
-8                            now         1433     0.2     0.6     6.0     273        0.8%
-9                            first       1682     0.2     1.0    40.3     314        1.5%
-9                            now         1427     0.2     0.5     7.4     172        0.8%
-model gateway lost 7         first       1633     0.2    69.3   153.5     310        9.3%
-model gateway lost 7         now         1349     0.2     4.1    64.7     220        2.6%
-model gateway lost 8         first       1707     0.2     1.9    89.0     206        3.0%
-model gateway lost 8         now         1478     0.2     0.5    12.9      98        0.6%
-model gateway lost 9         first       1714     0.2    82.7   187.7     339       10.6%
-model gateway lost 9         now         1421     0.2    40.7   161.6     322        6.3%
-model load 7                 first       2332     0.2    70.6   188.4     606        9.9%
-model load 7                 now         1983     0.2    45.9   145.7     284        7.3%
-model load 8                 first       1008     0.2   111.2   235.5     677       18.3%
-model load 8                 now          666     0.2    68.7   176.3     710       10.2%
-model load 9                 first       1066     0.2    88.8   165.8     231       12.3%
-model load 9                 now          725     0.2    15.7    94.1     213        4.1%
-model worker lost 7          first       1711     0.4    88.9   206.7     398       10.1%
-model worker lost 7          now         1415     0.4     4.5    77.2     229        3.3%
-model worker lost 8          first       1666     0.2    71.6   168.3     261        8.8%
-model worker lost 8          now         1408     0.2     0.7    41.9     177        1.7%
-model worker lost 9          first       1605     0.1     4.1    13.3      55        0.2%
-model worker lost 9          now         1368     0.1     0.2     4.2      65        0.2%
-model worker slow or hung 7  first       1582     0.1     3.2    14.6      75        0.3%
-model worker slow or hung 7  now         1359     0.1     0.2     5.2      43        0.2%
-model worker slow or hung 8  first       1698     0.2    78.5   177.2     411        9.2%
-model worker slow or hung 8  now         1435     0.2     7.1    67.9     263        3.2%
-model worker slow or hung 9  first       1786     0.4    66.4   227.0     395        8.7%
-model worker slow or hung 9  now         1448     0.4     3.6    61.4     306        2.6%
+7                            first       1639     0.2    11.4   118.7    1002        3.9%
+7                            now         1377     0.2     1.0    77.4     190        2.4%
+8                            first       1663     0.2    25.0   116.7     425        5.0%
+8                            now         1392     0.2     7.0    69.3     123        3.3%
+9                            first       1686     0.2    41.0   146.0     666        6.3%
+9                            now         1410     0.2    30.6   124.2     519        5.7%
+model gateway lost 7         first       1599     0.1     2.8    11.3     149        0.3%
+model gateway lost 7         now         1351     0.1     0.2     4.0      95        0.2%
+model gateway lost 8         first       1773     0.2    78.4   182.8     404       10.6%
+model gateway lost 8         now         1424     0.2    26.9   112.9     309        5.1%
+model gateway lost 9         first       1770     0.2    76.1   194.5     325       10.6%
+model gateway lost 9         now         1438     0.2    25.6   110.2     274        5.3%
+model load 7                 first       2242     0.1     2.0     8.2      37        0.1%
+model load 7                 now         1968     0.1     0.3     3.0      43        0.1%
+model load 8                 first        902     0.1     6.0    18.5     112        0.9%
+model load 8                 now          638     0.1     1.0     7.0      38        0.2%
+model load 9                 first       1217     0.4   149.2   256.8     405       13.1%
+model load 9                 now          853     0.4    19.3    93.4     201        4.5%
+model worker lost 7          first       1606     0.1     3.4    13.1     158        0.3%
+model worker lost 7          now         1369     0.1     0.2     3.4     115        0.2%
+model worker lost 8          first       1722     0.2    54.2   147.4     258        7.8%
+model worker lost 8          now         1425     0.2     0.5    47.3     187        1.5%
+model worker lost 9          first       1723     0.3    59.8   163.6     287        8.2%
+model worker lost 9          now         1438     0.3     1.0    74.2     186        2.1%
+model worker slow or hung 7  first       1599     0.1     3.6    16.1     175        0.2%
+model worker slow or hung 7  now         1389     0.1     0.3     5.0      28        0.1%
+model worker slow or hung 8  first       1745     0.2    50.9   149.4     617        7.3%
+model worker slow or hung 8  now         1441     0.2     2.6    70.6     459        2.4%
+model worker slow or hung 9  first       1623     0.1     3.7    12.4      75        0.1%
+model worker slow or hung 9  now         1402     0.1     0.2     3.9      79        0.1%
 
 FIRST WORD. Model calls whose first part arrived within so many seconds, current version.
 run                            0.25     8    15    30    60   all
-model gateway lost 7             22    30    38    38    38    38
-model gateway lost 8             11    11    11    15    15    15
-model gateway lost 9             23    25    36    36    36    36
-model load 7                     65    66    87    89    89    89
-model load 8                      4     4    19    19    19    19
-model load 9                      8    13    26    26    26    26
-model worker lost 7              21    21    27    34    34    34
-model worker lost 8              12    14    16    16    16    16
-model worker lost 9              26    34    36    36    36    36
+model gateway lost 7             24    30    38    39    39    39
+model gateway lost 8             10    11    15    15    15    15
+model gateway lost 9             21    23    37    38    38    38
+model load 7                     66    75    87    89    89    89
+model load 8                      3     5    16    18    18    18
+model load 9                      8     8    14    23    23    23
+model worker lost 7              27    37    38    40    40    40
+model worker lost 8              12    12    16    16    16    16
+model worker lost 9              26    26    35    36    36    36
 model worker slow or hung 7      29    37    39    40    40    40
 model worker slow or hung 8       9     9    15    15    16    16
-model worker slow or hung 9      22    22    31    37    37    37
+model worker slow or hung 9      21    32    36    37    37    37
 
 MEMORY during the hour of steady load, in MiB.
 minute          api  gateway-0  gateway-1   postgres  telemetry         ui
-0              2518          6         14         82       1163         52
-5              2357         10         13        108       1336         52
-10             2358         12         14        123       1350         52
-15             2358         12         14        140       1385         52
-20             2358         12         14        159       1367         52
-25             2358         13         14        174       1385         52
-30             2358         14         14        189       1378         52
-35             2358         13         14        204       1443         52
-40             2358         13         14        221       1381         52
-45             2358         13         14        225       1434         52
-50             2358         15         14        226       1520         52
-55             2358         15         14        226       1423         52
+0              2513         15          5         80        595         52
+5              2336         19          5        114        755         52
+10             2336         20          5        129        740         52
+15             2336         21          5        144        731         52
+20             2336         21          5        159        817         52
+25             2336         22          6        175        783         52
+30             2336         22          5        190        818         52
+35             2336         23          5        204        782         52
+40             2336         23          5        218        817         52
+45             2337         23          6        222        894         52
+50             2337         24          5        223        793         52
+55             2336         23          5        224        759         65

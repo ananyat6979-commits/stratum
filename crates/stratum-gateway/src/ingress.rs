@@ -60,8 +60,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// it to a second worker is safe. More tries would multiply load in an outage.
 const MAX_ATTEMPTS: usize = 2;
 
-/// Sent with every refusal that a later attempt could get past.
-const RETRY_AFTER_SECONDS: &str = "1";
+/// Longest wait a refusal suggests, however long answers take at the moment.
+const MAX_RETRY_AFTER_SECONDS: f64 = 60.0;
 
 /// Unfinished requests allowed per worker unless the operator sets a limit.
 /// This is a safety bound, not a tuned value. The useful limit depends on how
@@ -376,6 +376,8 @@ impl AppState {
         // measured ~83s warm-call baseline without being unbounded.
         let worker_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
+            // Workers are private, so proxy settings meant for the internet do not apply.
+            .no_proxy()
             .build()
             .expect("failed to build worker HTTP client");
         (event_log, worker_client)
@@ -478,6 +480,7 @@ fn select_worker(
     };
     let route = |workers: &[WorkerSpec]| {
         let router = state.router.as_ref();
+        let _timer = state.metrics.time_decision();
         route_and_log(router, replay_key, prompt, 0u128, workers, &state.event_log)
             .map(|(decision, _event)| decision)
     };
@@ -495,11 +498,14 @@ fn select_worker(
     Ok((decision, in_flight))
 }
 
-/// A refusal that tells the client when to try again.
-fn refuse(status: StatusCode, body: serde_json::Value) -> Response {
+/// A refusal that tells the client when to try again, in whole seconds and
+/// never less than one.
+fn refuse(status: StatusCode, retry_after: Duration, body: serde_json::Value) -> Response {
+    let seconds = retry_after.as_secs_f64().ceil();
+    let seconds = seconds.clamp(1.0, MAX_RETRY_AFTER_SECONDS);
     (
         status,
-        [(header::RETRY_AFTER, RETRY_AFTER_SECONDS)],
+        [(header::RETRY_AFTER, seconds.to_string())],
         Json(body),
     )
         .into_response()
@@ -525,11 +531,16 @@ impl DispatchError {
         }
     }
 
+    /// Whether the worker could not even be reached, so that no work was started.
+    fn is_connect(&self) -> bool {
+        matches!(self, Self::Unreachable(e) if e.is_connect())
+    }
+
     /// Whether another worker may still help. After a full timeout the caller
     /// has waited too long already.
     fn is_worth_another_worker(&self) -> bool {
         match self {
-            Self::Unreachable(e) => e.is_connect() || !e.is_timeout(),
+            Self::Unreachable(e) => self.is_connect() || !e.is_timeout(),
             _ => self.is_worker_fault(),
         }
     }
@@ -660,6 +671,15 @@ async fn complete_chat(
         )
             .into_response();
     }
+    if parsed.stream {
+        // A client that waits for events cannot read one whole reply.
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "streaming is not supported, send \"stream\": false" })),
+        )
+            .into_response();
+    }
+
     let auth_header = extract_auth_header(headers);
 
     // SLA class is assigned twice in this function's call graph: once here
@@ -678,6 +698,7 @@ async fn complete_chat(
         );
         return refuse(
             StatusCode::TOO_MANY_REQUESTS,
+            Duration::ZERO, // the bucket gains a token within a second
             json!({
                 "error": "rate limit exceeded",
                 "sla_class": sla_class.as_str(),
@@ -692,6 +713,7 @@ async fn complete_chat(
         );
         return refuse(
             StatusCode::TOO_MANY_REQUESTS,
+            Duration::ZERO,
             json!({
                 "error": "router is shedding load",
                 "sla_class": sla_class.as_str(),
@@ -738,8 +760,12 @@ async fn complete_chat(
             Ok(selected) => selected,
             Err(SelectError::AtCapacity) => {
                 tracing::warn!("request rejected: every worker is at its in-flight limit");
+                let registry = state.worker_registry.as_ref();
                 return refuse(
                     StatusCode::TOO_MANY_REQUESTS,
+                    registry
+                        .and_then(|r| r.usual_call_time())
+                        .unwrap_or_default(),
                     json!({ "error": "every worker is at its in-flight limit" }),
                 );
             }
@@ -751,6 +777,7 @@ async fn complete_chat(
                 tracing::warn!("routing failed: no worker is available");
                 return refuse(
                     StatusCode::SERVICE_UNAVAILABLE,
+                    PROBE_INTERVAL,
                     json!({ "error": "routing failed: no workers available for routing" }),
                 );
             }
@@ -759,6 +786,7 @@ async fn complete_chat(
                 state.broken.send_replace(true);
                 return refuse(
                     StatusCode::SERVICE_UNAVAILABLE,
+                    PROBE_INTERVAL,
                     json!({ "error": format!("routing failed: {e}") }),
                 );
             }
@@ -829,8 +857,7 @@ async fn complete_chat(
             );
 
             // OpenAI fields first, then the gateway's own.
-            let mut reply =
-                to_openai_completion(&inference_request.replay_key, &parsed.model, &worker_body);
+            let mut reply = to_openai_completion(&inference_request, &parsed.model, &worker_body);
             reply["replay_key"] = json!(inference_request.replay_key);
             reply["sla_class"] = json!(sla_class.as_str());
             reply["routed_to_worker"] = json!(worker.worker_id);
@@ -840,15 +867,17 @@ async fn complete_chat(
             reply["worker_response"] = worker_body;
             (StatusCode::OK, Json(reply)).into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
+        Err(e) => {
+            let body = json!({
                 "error": e.to_string(),
                 "replay_key": inference_request.replay_key,
                 "routed_to_worker": worker.worker_id,
-            })),
-        )
-            .into_response(),
+            });
+            if e.is_connect() {
+                return refuse(StatusCode::BAD_GATEWAY, PROBE_INTERVAL, body);
+            }
+            (StatusCode::BAD_GATEWAY, Json(body)).into_response()
+        }
     }
 }
 
@@ -993,6 +1022,7 @@ mod tests {
         let response = app.oneshot(json_request(body, None)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
     }
 
     #[tokio::test]
@@ -1367,6 +1397,8 @@ mod tests {
             "http://127.0.0.1:0",
         );
         state.max_in_flight_per_worker = 1;
+        let registry = state.worker_registry.as_ref().expect("registry");
+        registry.record_completion("worker-0", "fixture", Duration::from_millis(2200), None);
         let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
         let send = || build_router(state.clone()).oneshot(json_request(body, None));
 
@@ -1374,7 +1406,7 @@ mod tests {
         arrived.notified().await;
         let refused = send().await.expect("gateway response");
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "3");
 
         release.notify_one();
         let first = first.await.expect("first request").expect("response");
@@ -1498,6 +1530,16 @@ mod tests {
             assert_eq!(response.status(), expected);
         }
         assert!(*broken.borrow_and_update());
+    }
+
+    #[tokio::test]
+    async fn streaming_is_refused_rather_than_ignored() {
+        let state = test_state_with_unreachable_worker();
+        let body = r#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let app = build_router(state.clone());
+        let response = app.oneshot(json_request(body, None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(state.event_log.is_empty().unwrap());
     }
 
     #[tokio::test]
@@ -1653,6 +1695,8 @@ mod tests {
                     .await
                     .expect("gateway response");
                 assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+                // The worker did start on it, so nothing says that a later try helps.
+                assert!(!response.headers().contains_key(header::RETRY_AFTER));
             }
             assert_eq!(registry.health("worker-0"), Some(expected), "{model}");
         }

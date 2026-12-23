@@ -15,7 +15,7 @@ Two more cases showed up once those were fixed. A worker's server can answer eve
 
 - **One second try.** If a worker cannot be reached, answers with a server error or returns an unfinished generation, the request goes once to a worker it has not tried. Client errors such as an unknown model are returned as they are.
 - **Probes.** The gateway asks every worker for its version every two seconds, with a two second timeout. Two silent probes in a row make a worker unavailable. Any reply counts as alive.
-- **Stall limit.** A worker that has unfinished requests and completes none for `STRATUM_STALL_SECONDS` becomes unavailable. A working worker completes something at least once per answer time, however long its queue is, so a busy one is not mistaken for a hung one. The limit is off by default, because only the operator knows the longest valid answer.
+- **Stall limit.** The gateway reads each answer in parts while the worker writes it. A worker that has unfinished requests and sends no part of any answer for `STRATUM_STALL_SECONDS` becomes unavailable. Counting whole answers instead would mistake a long answer for a hung worker. A worker is silent while it reads a prompt, so the limit must exceed the longest time to a first token. It is off by default, because only the operator knows that time.
 - **Return after a real token.** An unavailable worker comes back once it answers a probe and then generates one token with the model that was used last.
 - **Release.** Requests that wait on a worker when it becomes unavailable are dropped there and take their second try.
 - **Shortest expected wait first.** Until the scored strategy has cache data, a request goes to the worker with the lowest (unfinished requests + 1) × slowness. Slowness is the larger of two ratios: the worker's latest seconds per token against the fastest worker's, and its time without any answer against the usual length of a call. Below 1.5 it counts as 1, so that equal workers share the load. A measured speed expires after ten call times, so a worker that has recovered gets its share back.
@@ -28,4 +28,4 @@ Two more cases showed up once those were fixed. A worker's server can answer eve
 - A frozen worker holds its requests for up to about eight seconds before they move, and a hung model for up to the stall limit and one probe. A slow worker keeps the requests it already has.
 - A slow worker is never removed. It gets work only while the others have long queues.
 - There is no hedging: a slow request is never sent to a second worker while the first still works on it.
-- Streaming replies are not supported by the gateway, and a request for one is refused. Once they are supported, a second try is only safe before the first token has been sent.
+- The gateway passes an answer on only once it is complete, and refuses a request for a streamed reply. If it passed the parts on, a second try would only be safe before the first of them.

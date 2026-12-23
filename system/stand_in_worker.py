@@ -1,9 +1,9 @@
 """An Ollama-shaped worker that takes a fixed time per request and runs no model.
 
-It copies three behaviours that matter under load: a fixed number of slots with
-requests queueing for them, a slot freed as soon as the caller hangs up, and
-503 once the queue is full. Its answers quote the first passage of DocMind's
-prompt, so DocMind's quote checks run for real.
+It copies four behaviours that matter under load: a fixed number of slots with
+requests queueing for them, an answer sent in parts while it is written, a slot
+freed as soon as the caller hangs up, and 503 once the queue is full. Its answers
+quote the first passage of DocMind's prompt, so DocMind's quote checks run for real.
 
 `POST /control {"seconds": 5}` changes the speed while it runs.
 """
@@ -16,10 +16,12 @@ import select
 import socket
 import threading
 import time
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 QUEUE_LIMIT = 512  # Ollama's OLLAMA_MAX_QUEUE default
 POLL_SECONDS = 0.005
+PARTS = 10  # evenly spread over the time of an answer
 
 
 class Worker(ThreadingHTTPServer):
@@ -34,9 +36,10 @@ class Worker(ThreadingHTTPServer):
         self.lock = threading.Lock()
 
 
-def hung_up(connection: socket.socket) -> bool:
+def check_caller(connection: socket.socket) -> None:
     readable, _, _ = select.select([connection], [], [], 0)
-    return bool(readable) and connection.recv(1, socket.MSG_PEEK) == b""
+    if readable and connection.recv(1, socket.MSG_PEEK) == b"":
+        raise ConnectionAbortedError("the caller hung up")
 
 
 def answer(prompt: str) -> str:
@@ -59,6 +62,7 @@ def answer(prompt: str) -> str:
 class Handler(BaseHTTPRequestHandler):
     server: Worker
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # send every part at once, as Ollama does
 
     def do_GET(self) -> None:
         self.reply(200, {"version": "stand-in"})
@@ -75,36 +79,54 @@ class Handler(BaseHTTPRequestHandler):
         if full:
             self.reply(503, {"error": "server busy, please try again"})
             return
+        text = answer(body["prompt"])
+        streamed = body.get("stream", True)
+        size = -(-len(text) // PARTS)
         try:
-            served = self.generate()
+            for part in self.work():
+                if streamed and part == 0:
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                if streamed:
+                    self.send_line({"response": text[size * part :][:size], "done": False})
+        except ConnectionError:
+            self.close_connection = True
+            return
         finally:
             with self.server.lock:
                 self.server.waiting -= 1
-        if not served:
-            self.close_connection = True
-            return
-        text = answer(body["prompt"])
-        report = {
+        last = {
+            "model": body["model"],
+            "response": "" if streamed else text,
+            "done": True,
             "prompt_eval_count": len(body["prompt"]) // 4,
             "eval_count": len(text) // 4,
             "eval_duration": int(self.server.seconds * 1e9),
         }
-        self.reply(200, {"model": body["model"], "response": text, "done": True, **report})
+        if streamed:
+            self.send_line(last, end=b"0\r\n\r\n")
+        else:
+            self.reply(200, last)
 
-    def generate(self) -> bool:
-        """Wait for a slot, then hold it. False if the caller left first."""
+    def work(self) -> Iterator[int]:
+        """Wait for a slot, then hold it and yield as each part is due. Raises
+        ConnectionAbortedError if the caller leaves."""
         while not self.server.slots.acquire(timeout=0.05):
-            if hung_up(self.connection):
-                return False
+            check_caller(self.connection)
         try:
             started = time.monotonic()
-            while time.monotonic() - started < self.server.seconds:
-                if hung_up(self.connection):
-                    return False
-                time.sleep(POLL_SECONDS)
-            return True
+            for part in range(PARTS):
+                while time.monotonic() - started < self.server.seconds * (part + 1) / PARTS:
+                    check_caller(self.connection)
+                    time.sleep(POLL_SECONDS)
+                yield part
         finally:
             self.server.slots.release()
+
+    def send_line(self, value: dict[str, object], end: bytes = b"") -> None:
+        line = json.dumps(value).encode() + b"\n"
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line) + end)
 
     def reply(self, status: int, value: dict[str, object]) -> None:
         content = json.dumps(value).encode()

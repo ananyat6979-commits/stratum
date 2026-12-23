@@ -16,13 +16,13 @@
 //! background. A frozen worker accepts requests and never answers, so only a
 //! probe can tell it from a slow one. A worker can also answer probes while the
 //! model behind it hangs. That shows only as unfinished requests of which none
-//! completes, see [`WorkerRegistry::remove_stalled`]. An Unavailable worker
+//! moves on, see [`WorkerRegistry::remove_stalled`]. An Unavailable worker
 //! returns as Degraded once a probe succeeds. A real completion then restores
 //! Healthy.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -100,17 +100,32 @@ pub struct WorkerEntry {
     speed: Option<Speed>,
     /// Holds true while Unavailable, so waiting requests can leave at once.
     lost: watch::Sender<bool>,
+    work: Arc<Work>,
+}
+
+/// What a worker's entry shares with the requests in progress there.
+#[derive(Debug)]
+struct Work {
     /// Requests dispatched to this worker that have not finished.
-    in_flight: Arc<AtomicUsize>,
+    in_flight: AtomicUsize,
+    /// When it last sent a part of any answer.
+    last_part: Mutex<Instant>,
 }
 
 /// Counts one dispatched request until dropped, including on cancellation.
 #[derive(Debug)]
-pub struct InFlightGuard(Arc<AtomicUsize>);
+pub struct InFlightGuard(Arc<Work>);
+
+impl InFlightGuard {
+    /// Record that the worker sent a part of this request's answer.
+    pub fn record_part(&self) {
+        *self.0.last_part.lock().unwrap() = Instant::now();
+    }
+}
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -127,7 +142,10 @@ impl WorkerEntry {
             last_progress: now,
             speed: None,
             lost: watch::Sender::new(false),
-            in_flight: Arc::default(),
+            work: Arc::new(Work {
+                in_flight: AtomicUsize::new(0),
+                last_part: Mutex::new(now),
+            }),
         }
     }
 
@@ -139,7 +157,7 @@ impl WorkerEntry {
 
     /// Dispatches to this worker that have not finished.
     pub fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::Relaxed)
+        self.work.in_flight.load(Ordering::Relaxed)
     }
 
     /// Record a successful routing outcome. Resets failure counter and
@@ -230,9 +248,7 @@ impl WorkerRegistry {
         let workers = self.workers.read().unwrap();
         workers
             .values()
-            .filter(|e| {
-                e.health.is_routable() && e.in_flight.load(Ordering::Relaxed) < max_in_flight
-            })
+            .filter(|e| e.health.is_routable() && e.in_flight() < max_in_flight)
             .map(|e| e.spec.clone())
             .collect()
     }
@@ -241,19 +257,17 @@ impl WorkerRegistry {
     pub fn track_dispatch(&self, worker_id: &str) -> Option<InFlightGuard> {
         let mut workers = self.workers.write().unwrap();
         workers.get_mut(worker_id).map(|entry| {
-            if entry.in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
+            if entry.work.in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
                 entry.last_progress = Instant::now();
             }
-            InFlightGuard(Arc::clone(&entry.in_flight))
+            InFlightGuard(Arc::clone(&entry.work))
         })
     }
 
     /// Unfinished dispatches to this worker, 0 if it is not registered.
     pub fn in_flight(&self, worker_id: &str) -> usize {
         let workers = self.workers.read().unwrap();
-        workers
-            .get(worker_id)
-            .map_or(0, |entry| entry.in_flight.load(Ordering::Relaxed))
+        workers.get(worker_id).map_or(0, WorkerEntry::in_flight)
     }
 
     /// How long a new request would wait at each worker, counted in answers of
@@ -324,10 +338,10 @@ impl WorkerRegistry {
         lost
     }
 
-    /// Longest time a worker may hold unfinished requests without completing
-    /// one. While a worker works, some request completes at least once per
-    /// generation time, however many wait in its queue. The limit must therefore
-    /// exceed the longest valid generation. Unset, no worker is removed for this.
+    /// Longest time a worker may hold unfinished requests without sending a part
+    /// of any answer. A worker is silent while it reads a prompt, so the limit must
+    /// exceed the longest valid time to a first token. Unset, no worker is removed
+    /// for this.
     pub fn set_stall_limit(&self, limit: Duration) {
         // A second call would silently change a running system, so it is ignored.
         let _ = self.stall_limit.set(limit);
@@ -342,9 +356,11 @@ impl WorkerRegistry {
         let Some(entry) = workers.get_mut(worker_id) else {
             return false;
         };
-        let stalled = entry.health.is_routable()
-            && entry.in_flight() > 0
-            && entry.last_progress.elapsed() >= *limit;
+        let last_sign = entry
+            .last_progress
+            .max(*entry.work.last_part.lock().unwrap());
+        let stalled =
+            entry.health.is_routable() && entry.in_flight() > 0 && last_sign.elapsed() >= *limit;
         if stalled {
             entry.set_health(WorkerHealth::Unavailable);
         }
@@ -508,21 +524,22 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_that_completes_nothing_is_removed_while_others_stay() {
+    fn a_worker_that_sends_nothing_is_removed_while_others_stay() {
         let registry = WorkerRegistry::new();
         let limit = Duration::from_millis(40);
-        ["hung", "idle", "busy", "refusing"]
-            .iter()
-            .for_each(|id| registry.register(spec(id)));
-        let _calls = ["hung", "busy", "refusing"].map(|id| registry.track_dispatch(id));
+        let ids = ["hung", "idle", "busy", "refusing", "long-answer"];
+        ids.iter().for_each(|id| registry.register(spec(id)));
+        let calls =
+            ["hung", "busy", "refusing", "long-answer"].map(|id| registry.track_dispatch(id));
         std::thread::sleep(limit);
         assert!(!registry.remove_stalled("hung"), "no limit is set");
 
         registry.set_stall_limit(limit);
         registry.record_completion("busy", "m", limit, None);
         registry.record_reply("refusing");
-        let removed = ["hung", "idle", "busy", "refusing"].map(|id| registry.remove_stalled(id));
-        assert_eq!(removed, [true, false, false, false]);
+        calls[3].as_ref().expect("registered").record_part();
+        let removed = ids.map(|id| registry.remove_stalled(id));
+        assert_eq!(removed, [true, false, false, false, false]);
         assert_eq!(registry.health("hung"), Some(WorkerHealth::Unavailable));
         assert_eq!(registry.last_model().as_deref(), Some("m"));
 

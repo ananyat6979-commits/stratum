@@ -120,7 +120,7 @@ async fn probe(registry: &Weak<WorkerRegistry>, client: &reqwest::Client, entry:
         if registry.remove_stalled(&worker.worker_id) {
             tracing::warn!(
                 stratum.worker_id = %worker.worker_id,
-                "worker accepts requests but completes none, removed from routing"
+                "worker accepts requests but answers none, removed from routing"
             );
         }
         registry.last_model()
@@ -139,7 +139,7 @@ async fn probe(registry: &Weak<WorkerRegistry>, client: &reqwest::Client, entry:
             "stream": false,
             "options": { "num_predict": 1 },
         });
-        if generate(client, worker, &one_token).await.is_err() {
+        if generate(client, worker, &one_token, || {}).await.is_err() {
             return;
         }
     }
@@ -374,8 +374,11 @@ impl AppState {
         // real worker on this hardware would time out before Ollama could
         // finish, regardless of model warmth. 120s gives headroom above the
         // measured ~83s warm-call baseline without being unbounded.
+        //
+        // The time starts again with every part of an answer, so a long answer is
+        // not cut off while the worker still writes it.
         let worker_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .read_timeout(Duration::from_secs(120))
             // Workers are private, so proxy settings meant for the internet do not apply.
             .no_proxy()
             .build()
@@ -567,15 +570,18 @@ impl std::fmt::Display for DispatchError {
     }
 }
 
-/// Send one generation to a worker. Success means the worker says it is done.
+/// Send one generation to a worker and call `on_part` for each part of the answer.
+/// Success means the worker says it is done. Returns its last message, with the
+/// whole answer in it.
 async fn generate(
     client: &reqwest::Client,
     worker: &WorkerSpec,
     payload: &serde_json::Value,
+    mut on_part: impl FnMut(),
 ) -> Result<serde_json::Value, DispatchError> {
     let mut trace_headers = HeaderMap::new();
     telemetry::inject_trace_context(&mut trace_headers);
-    let reply = client
+    let mut reply = client
         .post(format!("{}/api/generate", worker.address))
         .headers(trace_headers)
         .json(payload)
@@ -585,14 +591,25 @@ async fn generate(
     if !reply.status().is_success() {
         return Err(DispatchError::Status(reply.status()));
     }
-    match reply.json::<serde_json::Value>().await {
-        Ok(body)
-            if body["done"] == true && body["response"].is_string() && body["error"].is_null() =>
-        {
-            Ok(body)
+    let (mut unread, mut answer) = (Vec::new(), String::new());
+    let mut last = serde_json::Value::Null;
+    while let Some(bytes) = reply.chunk().await.map_err(DispatchError::Unreachable)? {
+        on_part();
+        unread.extend_from_slice(&bytes);
+        let mut messages = serde_json::Deserializer::from_slice(&unread).into_iter();
+        // A message that is cut off here is read again with the next bytes.
+        while let Some(Ok(message)) = messages.next() {
+            last = message;
+            answer.push_str(last["response"].as_str().unwrap_or_default());
         }
-        _ => Err(DispatchError::Incomplete),
+        let read = messages.byte_offset();
+        unread.drain(..read);
     }
+    if last["done"] == true && last["response"].is_string() && last["error"].is_null() {
+        last["response"] = answer.into();
+        return Ok(last);
+    }
+    Err(DispatchError::Incomplete)
 }
 
 /// Call a worker, but stop waiting as soon as it becomes Unavailable.
@@ -600,6 +617,7 @@ async fn call_worker(
     state: &AppState,
     worker: &WorkerSpec,
     payload: &serde_json::Value,
+    on_part: impl FnMut(),
 ) -> Result<serde_json::Value, DispatchError> {
     let lost = async {
         match &state.worker_registry {
@@ -608,7 +626,7 @@ async fn call_worker(
         }
     };
     tokio::select! {
-        result = generate(&state.worker_client, worker, payload) => result,
+        result = generate(&state.worker_client, worker, payload, on_part) => result,
         () = lost => Err(DispatchError::Lost),
     }
 }
@@ -756,7 +774,7 @@ async fn complete_chat(
         // A panic leaves the locks it held unusable, so it is as final as a failed write.
         let selection =
             selection.unwrap_or_else(|panic| Err(SelectError::Broken(panic.to_string())));
-        let (routing_decision, _in_flight) = match selection {
+        let (routing_decision, in_flight) = match selection {
             Ok(selected) => selected,
             Err(SelectError::AtCapacity) => {
                 tracing::warn!("request rejected: every worker is at its in-flight limit");
@@ -794,7 +812,16 @@ async fn complete_chat(
 
         let worker = &routing_decision.worker;
         let timer = DispatchTimer::start(&state.metrics, &worker.worker_id);
-        let result = call_worker(state, worker, &worker_payload)
+        let mut is_first_part = true;
+        let on_part = || {
+            if std::mem::take(&mut is_first_part) {
+                timer.first_part();
+            }
+            if let Some(in_flight) = &in_flight {
+                in_flight.record_part();
+            }
+        };
+        let result = call_worker(state, worker, &worker_payload, on_part)
             .instrument(tracing::info_span!(
                 "worker_generate",
                 otel.kind = "client",
@@ -1517,6 +1544,65 @@ mod tests {
         .expect("worker readmitted after it generates");
     }
 
+    /// A worker that sends its answer in these pieces, with a pause before each.
+    fn slow_worker(pieces: &'static [&'static [u8]], pause: Duration) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind worker fixture");
+        let address = listener.local_addr().expect("worker fixture address");
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                std::thread::spawn(move || {
+                    let mut connection = connection.expect("connection");
+                    let _ = connection.read(&mut [0; 4096]);
+                    let _ = connection.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    for piece in pieces {
+                        std::thread::sleep(pause);
+                        let _ = connection.write_all(piece);
+                    }
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_takes_longer_than_the_stall_limit_is_kept() {
+        // Cut inside a message and inside a letter, as a network may do it.
+        let pieces: &[&[u8]] = &[
+            b"{\"response\":\"He\",\"done\":false}\n{\"resp",
+            b"onse\":\"ll\xc3",
+            b"\xb6\",\"done\":false}\n",
+            b"{\"response\":\" there\",\"done\":false}\n",
+            b"{\"response\":\"\",\"done\":true,\"eval_count\":3}\n",
+        ];
+        let pause = Duration::from_millis(100);
+        let state = two_worker_state(slow_worker(pieces, pause), healthy_worker().await);
+        let registry = state.worker_registry.clone().expect("registry");
+        registry.set_stall_limit(pause * 4);
+        tokio::spawn(probe_workers(
+            Arc::downgrade(&registry),
+            reqwest::Client::new(),
+            Duration::from_millis(5),
+        ));
+
+        let response = build_router(state.clone())
+            .oneshot(json_request(HELLO, None))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let reply: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(
+            reply["choices"][0]["message"]["content"],
+            "Hell\u{f6} there"
+        );
+        assert_eq!(reply["worker_response"]["eval_count"], 3);
+        assert_eq!(reply["routed_to_worker"], "worker-0");
+    }
+
     #[tokio::test]
     async fn a_gateway_that_cannot_log_refuses_and_asks_for_a_restart() {
         let state = two_worker_state(healthy_worker().await, healthy_worker().await);
@@ -1721,7 +1807,7 @@ mod tests {
             post(move |Json(request): Json<serde_json::Value>| {
                 let reply = reply_number.fetch_add(1, Ordering::Relaxed);
                 async move {
-                    if request["options"]["num_predict"] != 17 || request["stream"] != false {
+                    if request["options"]["num_predict"] != 17 || request["stream"] != true {
                         return "invalid worker options";
                     }
                     match reply {

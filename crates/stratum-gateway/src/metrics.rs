@@ -37,6 +37,7 @@ pub struct Metrics {
     decision: Histogram,
     dispatches: IntCounterVec,
     dispatch_duration: HistogramVec,
+    first_token: HistogramVec,
     in_flight: IntGaugeVec,
     routable: IntGaugeVec,
 }
@@ -106,6 +107,12 @@ impl Default for Metrics {
                 "stratum_worker_duration_seconds",
                 "Time spent on one call to a worker.",
                 &["worker", "outcome"],
+                GENERATION_BUCKETS,
+            ),
+            first_token: histogram(
+                "stratum_first_token_seconds",
+                "Time from the call to a worker to the first part of its answer.",
+                &["worker"],
                 GENERATION_BUCKETS,
             ),
             in_flight: gauge(
@@ -212,6 +219,14 @@ impl<'a> DispatchTimer<'a> {
             started: Instant::now(),
             outcome: "abandoned",
         }
+    }
+
+    /// Record that the worker has sent the first part of its answer.
+    pub fn first_part(&self) {
+        self.metrics
+            .first_token
+            .with_label_values(&[self.worker])
+            .observe(self.started.elapsed().as_secs_f64());
     }
 
     pub fn finish(mut self, outcome: &'static str) -> Duration {

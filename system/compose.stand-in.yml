@@ -24,7 +24,7 @@ services:
   gateway-0: &gateway
     environment:
       STRATUM_MAX_IN_FLIGHT: ${WORKER_QUEUE:-16}
-      STRATUM_STALL_SECONDS: ${STALL_SECONDS:-10}
+      STRATUM_STALL_SECONDS: ${STALL_SECONDS:-3}
   gateway-1: *gateway
   api:
     environment:

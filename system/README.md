@@ -32,7 +32,7 @@ The first start builds DocMind and the gateway and downloads a 400 MB model, so 
 | http://127.0.0.1:3000/d/stratum-docmind | The dashboard. Each slow question links to its trace. Three [alerts](telemetry/alerts.yaml) are listed there too, but notify nobody. |
 | http://127.0.0.1:8080/metrics | The first gateway's raw metrics. The second one's are on port 8081. |
 
-This repository's own design documents are loaded as the library, so ask about those. An answer takes 20 to 30 seconds on four cores. The model is Qwen2.5 0.5B, chosen because two copies fit on a laptop CPU. It is too small to judge answer quality.
+This repository's own design documents are loaded as the library, so ask about those. An answer takes 20 to 40 seconds on four cores. The model is Qwen2.5 0.5B, chosen because two copies fit on a laptop CPU. It is too small to judge answer quality.
 
 To test the software without waiting for a model, replace both workers with stand-ins that take half a second per answer:
 
@@ -81,7 +81,7 @@ The same measurement runs on GitHub's machines from the [System workflow](../.gi
 | `MODEL` | `qwen2.5:0.5b` | Any Ollama model |
 | `WORKER_SLOTS` | 1, or 4 with stand-ins | Answers a worker produces at once |
 | `WORKER_QUEUE` | 3, or 16 with stand-ins | Unfinished calls allowed per worker before the gateway refuses |
-| `STALL_SECONDS` | 60, or 10 with stand-ins | A worker with unfinished calls that completes none for this long is taken out of service. Must exceed the longest answer |
+| `STALL_SECONDS` | 50, or 3 with stand-ins | A worker with unfinished calls that sends no part of an answer for this long is taken out of service. Must exceed the longest time to a first word |
 | `ACTIVE_QUERIES` | 4, or 16 with stand-ins | Questions each of DocMind's two server processes works on before it refuses |
 | `WORKER_THREADS` | 2 | Threads per model server. More than its cores makes it nearly stop |
 | `WORKER_0_CPUS`, `WORKER_1_CPUS` | `0,1` and `2,3` | Cores of each model server |

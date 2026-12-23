@@ -42,7 +42,7 @@ execution discipline forbids.
 **Pros**: The `tracing` crate is already in the dependency tree as a
 transitive dependency of `axum`. Making it explicit adds zero new
 transitive dependencies. `tracing-subscriber` with a JSON formatter
-writes OTel-compatible structured spans to stdout — these are parseable
+writes OTel-compatible structured spans to stdout. These are parseable
 by Loki (when available) and verifiable locally by reading stdout.
 Span field names are defined as Rust constants in `telemetry::fields`,
 making them compile-checked across the codebase rather than freeform
@@ -76,7 +76,7 @@ startup.
   `init_telemetry()`. The span structure is unchanged.
 
 **Negative**:
-- Spans go to stdout in development — this is noise if the developer
+- Spans go to stdout in development. This is noise if the developer
   doesn't want to see them. Controlled via `RUST_LOG` env var
   (`RUST_LOG=warn` silences info spans).
 - Without a running collector, there is no distributed trace to view.
@@ -95,3 +95,11 @@ startup.
 Add the OTLP exporter when Docker or Oracle Cloud free tier is
 available and Jaeger can run. The switch is additive, no existing
 code needs to change, only `Cargo.toml` and `init_telemetry()`.
+
+## Update, 2026-12-22
+
+The trigger is met: the system in `system/` runs a collector. The exporter is
+an extra subscriber layer, active only when `OTEL_EXPORTER_OTLP_ENDPOINT` is
+set. JSON logs on stdout are unchanged. The switch needed more than a
+dependency: the gateway also had to read and pass on the `traceparent` header,
+or each service would have shown a separate trace.

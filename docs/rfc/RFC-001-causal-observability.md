@@ -194,7 +194,9 @@ tolerance threshold.
    bound. Snapshot-based compaction (similar to Raft log compaction) is
    deferred to Phase 4 when the log size becomes a real operational
    concern. For Phase 2, document the expected log growth rate in the
-   runbook and set a size alert.
+   runbook and set a size alert. *Since 2026-12-23 a gateway can keep only
+   its latest events (`STRATUM_EVENT_LOG_MAX_EVENTS`). There are still no
+   snapshots, so a replay starts at the oldest event that is left.*
 
 3. **Replay scope**: should replay reconstruct the full request lifecycle
    (ingress → routing → inference response) or only the routing decision?

@@ -110,11 +110,13 @@ impl HttpSignalsProvider {
             let signals_url = format!("{base_url}/signals");
             let register_url = format!("{base_url}/workers/register");
             let mut was_warm: Option<bool> = None;
+            let mut answered = true;
 
             // Do not retain the provider across a network wait or sleep.
             while poll_cache.strong_count() > 0 {
                 match Self::fetch_once(&client, &signals_url, max_staleness).await {
                     Ok(snapshot) => {
+                        answered = true;
                         let is_warm = snapshot
                             .workers
                             .iter()
@@ -125,7 +127,7 @@ impl HttpSignalsProvider {
                                 tracing::info!("cache-oracle is warm, scored routing is active");
                             } else {
                                 tracing::warn!(
-                                    "cache-oracle has too few measurements, routing is round-robin"
+                                    "cache-oracle has too few measurements, routing goes by expected wait"
                                 );
                             }
                         }
@@ -179,11 +181,14 @@ impl HttpSignalsProvider {
                         // single failed poll. Staleness handling in
                         // signals_for_workers() covers sustained outages;
                         // a transient blip should not discard good data.
-                        tracing::warn!(
-                            error = %e,
-                            url = %signals_url,
-                            "cache-oracle poll failed, retaining last-known signals"
-                        );
+                        // Only the first of several failures in a row is logged.
+                        if std::mem::replace(&mut answered, false) {
+                            tracing::warn!(
+                                error = %e,
+                                url = %signals_url,
+                                "cache-oracle poll failed, retaining last-known signals"
+                            );
+                        }
                     }
                 }
 

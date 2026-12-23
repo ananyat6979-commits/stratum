@@ -10,19 +10,26 @@ hex = "0.4"
 prost = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 axum = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 stratum-router = { path = "../stratum-router" }
 stratum-replay = { path = "../stratum-replay" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+prometheus = { version = "0.14.0", default-features = false }
+opentelemetry = "0.33.1"
+opentelemetry_sdk = "0.33.1"
+tracing-opentelemetry = "0.34.0"
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+opentelemetry-http = "0.33.1"
 
 [build-dependencies]
 prost-build = "0.13"
 protox = "0.7"
 
 [dev-dependencies]
+redb = "2"
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["sync"] }
 uuid = { version = "1.6", features = ["v4"] }

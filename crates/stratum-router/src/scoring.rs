@@ -123,9 +123,9 @@ impl Default for ScoreWeights {
 /// are possible when latency normalization produces extreme values.
 ///
 /// # Arguments
-/// * `signals` — the four oracle signals for this worker
-/// * `weights` — the current weight vector
-/// * `max_latency_ms` — the maximum predicted latency across all workers,
+/// * `signals`: the four oracle signals for this worker
+/// * `weights`: the current weight vector
+/// * `max_latency_ms`: the maximum predicted latency across all workers,
 ///   used to normalize the latency component. Must be > 0.0.
 pub fn compute_score(signals: &RoutingSignals, weights: &ScoreWeights, max_latency_ms: f64) -> f64 {
     debug_assert!(max_latency_ms > 0.0, "max_latency_ms must be > 0");

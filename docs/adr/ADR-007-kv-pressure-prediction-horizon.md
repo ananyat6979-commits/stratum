@@ -16,7 +16,7 @@ The predictor's Holt-Winters h-step forecast is `level + h * trend`,
 where `h = effective_horizon_ms / scrape_interval_ms`. With the current
 Prometheus scrape interval of 15,000ms and a 300ms effective horizon,
 `h = 0.02`. This means the trend term contributes at most 2% of one
-step's worth of trend to the forecast — `predict()`'s output is, by
+step's worth of trend to the forecast: `predict()`'s output is, by
 construction, dominated by the current level and behaves close to a
 last-value predictor.
 

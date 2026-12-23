@@ -20,10 +20,11 @@
 //! Values: bincode::serialize(&ReplayEvent) as &[u8]
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bincode::{deserialize, serialize};
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::logical_clock::{EventOrderingKey, LogicalClock};
@@ -134,8 +135,18 @@ impl From<Box<bincode::ErrorKind>> for EventLogError {
 /// Append-only event log backed by redb.
 pub struct AppendOnlyEventLog {
     db: Arc<Database>,
-    last_written_ts: Arc<Mutex<Option<u64>>>,
+    reserved: Mutex<Reserved>,
+    /// The latest timestamp on disk. Held for the length of a write.
+    written_ts: Mutex<Option<u64>>,
+    max_events: AtomicU64,
     pub clock: LogicalClock,
+}
+
+/// Events that have their place in the log.
+struct Reserved {
+    last_ts: Option<u64>,
+    /// Key and value of those that are not on disk yet, oldest first.
+    unwritten: Vec<((u64, u128), Vec<u8>)>,
 }
 
 impl AppendOnlyEventLog {
@@ -192,17 +203,23 @@ impl AppendOnlyEventLog {
             ));
         }
 
-        let db = if create_if_missing {
-            let db = Database::create(path.as_ref())?;
-            let write_txn = db.begin_write()?;
-            write_txn.open_table(EVENTS)?;
-            write_txn.commit()?;
-            db
+        if create_if_missing {
+            Self::in_database(Database::create(path.as_ref())?, node_id)
         } else {
             // Opening a log for inspection must not initialize a missing table.
-            Database::open(path.as_ref())?
-        };
+            Self::resume(Database::open(path.as_ref())?, node_id)
+        }
+    }
 
+    /// Same as [`Self::open`], for a database that is open already.
+    pub fn in_database(db: Database, node_id: impl Into<Arc<str>>) -> Result<Self, EventLogError> {
+        let write_txn = db.begin_write()?;
+        write_txn.open_table(EVENTS)?;
+        write_txn.commit()?;
+        Self::resume(db, node_id)
+    }
+
+    fn resume(db: Database, node_id: impl Into<Arc<str>>) -> Result<Self, EventLogError> {
         // The last ordered key is sufficient, even for sparse timestamps.
         let read_txn = db.begin_read()?;
         let table = read_txn.open_table(EVENTS)?;
@@ -216,9 +233,24 @@ impl AppendOnlyEventLog {
 
         Ok(Self {
             db: Arc::new(db),
-            last_written_ts: Arc::new(Mutex::new(last_ts)),
+            reserved: Mutex::new(Reserved {
+                last_ts,
+                unwritten: Vec::new(),
+            }),
+            written_ts: Mutex::new(last_ts),
+            max_events: AtomicU64::new(u64::MAX),
             clock,
         })
+    }
+
+    /// Keep only the latest `count` events, now and after every append. The file
+    /// then stops growing. A kept event may depend on one that is gone.
+    pub fn keep_latest(&self, count: u64) -> Result<(), EventLogError> {
+        let write_txn = self.db.begin_write()?;
+        remove_oldest(&mut write_txn.open_table(EVENTS)?, count)?;
+        write_txn.commit()?;
+        self.max_events.store(count, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Append a single event to the log.
@@ -232,33 +264,46 @@ impl AppendOnlyEventLog {
             .map(|((), event)| event)
     }
 
-    /// Append the payload returned by `build`, which runs under the write lock.
-    ///
-    /// Log order therefore matches the order in which `build` ran. Replaying a
-    /// stateful decision, such as a rotation counter, depends on that. `build`
-    /// must not append to the same log. If it fails, nothing is written.
+    /// Append the payload returned by `build`, see [`Self::reserve_with`].
     pub fn append_with<T, E: From<EventLogError>>(
         &self,
         event_id: u128,
         dependency_ids: Vec<u128>,
         build: impl FnOnce() -> Result<(T, Vec<u8>), E>,
     ) -> Result<(T, ReplayEvent), E> {
-        let mut last_ts_guard = self.last_written_ts.lock().unwrap();
-        let (value, payload) = build()?;
-        let event = self.write_event(&mut last_ts_guard, event_id, dependency_ids, payload)?;
+        let (value, event) = self.reserve_with(event_id, dependency_ids, build)?;
+        self.write_until(event.lamport_ts)?;
         Ok((value, event))
     }
 
-    fn write_event(
+    /// Give the payload returned by `build` its place in the log, without waiting
+    /// for the disk. [`Self::write_until`] puts it there.
+    ///
+    /// Log order matches the order in which `build` ran. Replaying a stateful
+    /// decision, such as a rotation counter, depends on that. `build` must not use
+    /// the same log. If it fails, nothing is written.
+    pub fn reserve_with<T, E: From<EventLogError>>(
         &self,
-        last_written_ts: &mut Option<u64>,
+        event_id: u128,
+        dependency_ids: Vec<u128>,
+        build: impl FnOnce() -> Result<(T, Vec<u8>), E>,
+    ) -> Result<(T, ReplayEvent), E> {
+        let mut reserved = self.reserved.lock().unwrap();
+        let (value, payload) = build()?;
+        let event = self.reserve(&mut reserved, event_id, dependency_ids, payload)?;
+        Ok((value, event))
+    }
+
+    fn reserve(
+        &self,
+        reserved: &mut Reserved,
         event_id: u128,
         dependency_ids: Vec<u128>,
         payload: Vec<u8>,
     ) -> Result<ReplayEvent, EventLogError> {
         let lamport_ts = self.clock.tick();
 
-        if let Some(last) = *last_written_ts {
+        if let Some(last) = reserved.last_ts {
             if lamport_ts <= last {
                 return Err(EventLogError::NonMonotonicTimestamp {
                     attempted: lamport_ts,
@@ -276,16 +321,38 @@ impl AppendOnlyEventLog {
         };
 
         let value = serialize(&event)?;
+        reserved.unwritten.push(((lamport_ts, event_id), value));
+        reserved.last_ts = Some(lamport_ts);
+        Ok(event)
+    }
+
+    /// Return once every event up to this timestamp is on disk.
+    ///
+    /// One write takes along all events that have a place by then, so callers that
+    /// arrive during a slow write share the next one. An event on disk therefore
+    /// means that all earlier ones are there too.
+    pub fn write_until(&self, lamport_ts: u64) -> Result<(), EventLogError> {
+        let mut written_ts = self.written_ts.lock().unwrap();
+        if *written_ts >= Some(lamport_ts) {
+            return Ok(());
+        }
+        let events = self.reserved.lock().unwrap().unwritten.clone();
 
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(EVENTS)?;
-            table.insert((lamport_ts, event_id), value.as_slice())?;
+            for (key, value) in &events {
+                table.insert(*key, value.as_slice())?;
+            }
+            remove_oldest(&mut table, self.max_events.load(Ordering::Relaxed))?;
         }
         write_txn.commit()?;
 
-        *last_written_ts = Some(lamport_ts);
-        Ok(event)
+        // Only now, so that a failed write loses nothing.
+        let mut reserved = self.reserved.lock().unwrap();
+        reserved.unwritten.drain(..events.len());
+        *written_ts = events.last().map(|((ts, _), _)| *ts).or(*written_ts);
+        Ok(())
     }
 
     /// Load all events in Lamport timestamp order.
@@ -370,6 +437,17 @@ impl AppendOnlyEventLog {
     }
 }
 
+/// Removes the oldest events until at most `keep` are left.
+fn remove_oldest(
+    table: &mut Table<(u64, u128), &[u8]>,
+    keep: u64,
+) -> Result<(), redb::StorageError> {
+    while table.len()? > keep {
+        table.pop_first()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +468,85 @@ mod tests {
         assert_eq!(events[0].event_id, a.event_id);
         assert_eq!(events[1].event_id, b.event_id);
         assert_eq!(events[2].event_id, c.event_id);
+    }
+
+    fn ids(log: &AppendOnlyEventLog) -> Vec<u128> {
+        let events = log.load_all().unwrap();
+        events.iter().map(|event| event.event_id).collect()
+    }
+
+    fn reserve(log: &AppendOnlyEventLog, event_id: u128) -> u64 {
+        let payload = || Ok::<_, EventLogError>(((), vec![]));
+        let (_, event) = log.reserve_with(event_id, vec![], payload).unwrap();
+        event.lamport_ts
+    }
+
+    #[test]
+    fn a_write_takes_along_every_event_that_has_a_place() {
+        let log = AppendOnlyEventLog::open(temp_log_path(), "node-0").unwrap();
+        let places = [reserve(&log, 1), reserve(&log, 2), reserve(&log, 3)];
+        assert!(log.is_empty().unwrap());
+        log.write_until(places[1]).unwrap();
+        assert_eq!(ids(&log), [1, 2, 3]);
+        log.write_until(places[2]).unwrap();
+        log.append(4, vec![], vec![]).unwrap();
+        assert_eq!(ids(&log), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn an_event_gets_its_place_while_another_waits_for_the_disk() {
+        let log = &AppendOnlyEventLog::open(temp_log_path(), "node-0").unwrap();
+        // The database lets one transaction write at a time.
+        let disk_is_busy = log.db.begin_write().unwrap();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| log.append(1, vec![], vec![]));
+            while log.written_ts.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            let (sender, receiver) = std::sync::mpsc::channel();
+            scope.spawn(move || sender.send(reserve(log, 2)));
+            let second = receiver.recv_timeout(std::time::Duration::from_secs(5));
+            drop(disk_is_busy);
+            first.join().unwrap().unwrap();
+            log.write_until(second.expect("no wait")).unwrap();
+        });
+        assert_eq!(ids(log), [1, 2]);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_gap_in_the_log() {
+        let log = AppendOnlyEventLog::open(temp_log_path(), "node-0").unwrap();
+        // With another type under its name, the table cannot be opened.
+        let other: TableDefinition<u8, u8> = TableDefinition::new("events");
+        let change = log.db.begin_write().unwrap();
+        change.delete_table(EVENTS).unwrap();
+        change.open_table(other).unwrap();
+        change.commit().unwrap();
+        assert!(log.append(1, vec![], vec![]).is_err());
+
+        let undo = log.db.begin_write().unwrap();
+        undo.delete_table(other).unwrap();
+        undo.commit().unwrap();
+        log.append(2, vec![], vec![]).unwrap();
+        assert_eq!(ids(&log), [1, 2]);
+    }
+
+    #[test]
+    fn a_limited_log_keeps_the_latest_events_and_goes_on_after_a_restart() {
+        let path = temp_log_path();
+        {
+            let log = AppendOnlyEventLog::open(&path, "node-0").unwrap();
+            for id in 0..5 {
+                log.append(id, vec![], vec![]).unwrap();
+            }
+            log.keep_latest(3).unwrap();
+            assert_eq!(ids(&log), [2, 3, 4]);
+            log.append(5, vec![], vec![]).unwrap();
+            assert_eq!(ids(&log), [3, 4, 5]);
+        }
+        let log = AppendOnlyEventLog::open(&path, "node-0").unwrap();
+        assert_eq!(log.append(6, vec![], vec![]).unwrap().lamport_ts, 6);
+        assert_eq!(ids(&log), [3, 4, 5, 6]);
     }
 
     #[test]

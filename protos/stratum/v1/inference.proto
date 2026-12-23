@@ -26,7 +26,7 @@ message InferenceRequest {
   int32 max_tokens = 5;
   
   // session_id groups requests by user session for cache affinity routing.
-  // Optional — missing session_id disables affinity routing.
+  // Optional: missing session_id disables affinity routing.
   optional string session_id = 6;
   
   // experiment_treatment is set by the router when an experiment is active.

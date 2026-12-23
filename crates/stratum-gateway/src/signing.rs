@@ -47,7 +47,7 @@ pub fn compute_replay_key(
     ingress_node_id: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    // Little-endian bytes for timestamp — consistent across architectures
+    // Little-endian bytes for timestamp, consistent across architectures
     hasher.update(ingress_timestamp_ns.to_le_bytes());
     hasher.update(body_sha256);
     hasher.update(ingress_node_id.as_bytes());

@@ -1,0 +1,42 @@
+{
+  "environment": {
+    "measured_at": "2026-12-23T12:56:25+00:00",
+    "stratum_commit": "49e9fc9271a4-dirty",
+    "docmind_source": "https://github.com/ananyat6979-commits/DocMind.git#4e5b526edaf29a7260cbfbdab5e0a310b55f6304",
+    "docmind_test_mode": false,
+    "mode": "model",
+    "model": "qwen2.5:0.5b",
+    "worker_command": null,
+    "worker_environment": {
+      "LLAMA_ARG_THREADS": "2",
+      "MODEL": "qwen2.5:0.5b",
+      "OLLAMA_CONTEXT_LENGTH": "8192",
+      "OLLAMA_KEEP_ALIVE": "-1",
+      "OLLAMA_MODELS": "/models",
+      "OLLAMA_NUM_PARALLEL": "1"
+    },
+    "gateway_environment": {
+      "OTEL_EXPORTER_OTLP_ENDPOINT": "http://telemetry:4318",
+      "RUST_LOG": "warn,stratum_gateway=info",
+      "STRATUM_BIND_ADDRESS": "0.0.0.0",
+      "STRATUM_EVENT_LOG_MAX_EVENTS": "1000000",
+      "STRATUM_EVENT_LOG_PATH": "/data/events.redb",
+      "STRATUM_MAX_IN_FLIGHT": "64",
+      "STRATUM_MAX_WAITING": "2",
+      "STRATUM_NODE_ID": "gateway-0",
+      "STRATUM_STALL_SECONDS": "50",
+      "STRATUM_WORKER_0_URL": "http://worker-0:11434",
+      "STRATUM_WORKER_1_URL": "http://worker-1:11434"
+    },
+    "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "cpu_count": 4,
+    "memory_gb": 16.8,
+    "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "runner": "GitHub Actions hosted runner",
+    "note": "the load generator, every service and both workers share this one machine"
+  },
+  "capacity_per_second": 0.06,
+  "faults": [
+    {"fault": "overload", "seed": 9, "rate_per_second": 0.18, "during": {"offered": 27, "answered": 6, "refused": 0, "failed": 21, "answered_share_of_accepted": 0.2222, "answer_seconds": {"p50": 59.886, "p95": 96.958, "p99": 96.958}, "refusal_seconds_p95": null, "failure_seconds_p95": 120.612, "statuses": {"200": 6, "503": 21}, "drafts": {"held": 6}}, "gateway_during": {"within_25_ms": 1.0, "decisions_within_25_ms": null, "worker_calls": {"worker-0 completed": 3, "worker-0 unreachable": 11, "worker-1 completed": 3, "worker-1 unreachable": 10}}, "after": {"offered": 12, "answered": 12, "refused": 0, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 32.033, "p95": 46.445, "p99": 46.445}, "refusal_seconds_p95": null, "failure_seconds_p95": null, "statuses": {"200": 12}, "drafts": {"held": 9, "quoted": 3}}}
+  ]
+}

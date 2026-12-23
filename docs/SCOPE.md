@@ -20,7 +20,8 @@ removal list and reasoning.
 
 | Component | What it actually does | Evidence |
 |---|---|---|
-| `stratum-gateway` | Loopback HTTP gateway with service classes, rate limiting, generation limits and worker health feedback. | [Ingress tests](../crates/stratum-gateway/src/ingress.rs) cover rejected requests, failed dispatch, malformed success bodies and recovery. |
+| `stratum-gateway` | HTTP gateway with service classes, rate limiting, generation limits, worker probes, removal of hung workers, one retry on another worker, metrics and traces. | [Ingress tests](../crates/stratum-gateway/src/ingress.rs) cover rejected requests, failed dispatch, malformed success bodies and recovery. |
+| [`system/`](../system) | DocMind, two gateways, two workers, PostgreSQL and telemetry started together, with load and failure tests. One machine, one copy of the API and the database. | [System workflow](../.github/workflows/system.yml) |
 | `stratum-router` | Round-robin and semantic strategies, stable registry order and per-worker signals. | [Router tests](../crates/stratum-router/src) and [the cross-language fixture](../ARCHITECTURE.md#reproduce-snapshot-coverage-locally). |
 | `stratum-replay` event log | Ordered redb records, clock recovery on reopen, range queries and streamed export. | [Storage tests](../crates/stratum-replay/src/event_log.rs) |
 | `stratum-replay` replay test | Matches the round-robin sequence given the same initial counter, ordered workers and call order. | [Replay tests](../crates/stratum-replay/tests/replay_determinism.rs) |
@@ -34,7 +35,7 @@ removal list and reasoning.
 
 Round-robin maintains a counter. A fresh router reproduces worker choices when
 the initial counter, worker order and request sequence match. Each choice is
-made while holding the log's write lock, so log order is routing order even
+made while the log hands out its place, so log order is routing order even
 under concurrent requests.
 An arbitrary slice of a live log cannot establish that initial state.
 
@@ -60,9 +61,8 @@ payloads as undecodable. Preserve the original reader alongside old logs.
 |---|---|---|
 | Configuration consensus | Idea | A replicated store for routing weights and experiment settings. Not the serving path. |
 | Backend scheduling | Blocked | Length-aware or NUMA-aware scheduling needs hooks inside the inference backend. Ollama exposes none. |
-| Fault injection | Idea | Worker kill and partition tests are possible against Ollama. Faults inside the backend are not. |
+| Faults inside a model server | Idea | [`system/`](../system/README.md) stops, freezes and slows whole processes. Ollama exposes no way to break a part of itself. |
 | Connecting the bandit | Undecided | `bandit.rs` holds a tested LinUCB learner that nothing calls. Routing weights are fixed at 0.25 each. |
-| Health route and graceful shutdown | Not started | Needed before unattended use. |
 
 Empty crates and packages for these ideas were removed on 2026-12-22.
 

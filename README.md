@@ -1,6 +1,6 @@
 # Stratum
 
-Stratum is a gateway that sits in front of Ollama-compatible LLM workers and picks which one gets each request. It writes the choice and the reason to an ordered log before the request leaves, and a separate tool reads the log back. I built it to compare routing strategies on a local machine.
+Stratum is a gateway that sits in front of Ollama-compatible LLM workers and picks which one gets each request. It writes the choice and the reason to an ordered log before the answer leaves, and a separate tool reads the log back. I built it to compare routing strategies on a local machine.
 
 [Architecture](ARCHITECTURE.md) · [Engineering review](docs/ENGINEERING_REVIEW.md) · [Scope](docs/SCOPE.md) · [Decision records](docs/adr) · [CI](https://github.com/ananyat6979-commits/Stratum/actions/workflows/ci.yml)
 
@@ -61,6 +61,19 @@ routing decisions by worker:
 
 On Windows, or with a real Ollama worker, follow the [setup guide](docs/runbooks/gateway-dev-setup.md).
 
+## Running a real application through it
+
+[`system/`](system) starts [DocMind](https://github.com/ananyat6979-commits/DocMind), my document question answering app, with its model calls going through Stratum to two model servers. One command starts it with traces and a dashboard, and another adds load and breaks a part on purpose. Here one of two simulated model servers froze for 45 seconds. Each line is one question, from the moment it was asked to the moment it ended. Pink ones got no answer.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/figures/worker-frozen-small-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/figures/worker-frozen-small-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/worker-frozen-dark.svg">
+  <img src="docs/figures/worker-frozen-light.svg" alt="Every question of one test as a line from the moment it was asked to the moment it ended. First version: 194 of 247 answered during the fault, with up to 71 open at once. Now: 246 of 246 answered, with up to 15 open at once." width="100%">
+</picture>
+
+Over all tests with one of them down, the first version answered 85% of the questions, and the current one answers all of them. The [failure report](docs/postmortems/2026-12-22-one-worker-down.md) has the measurements, what broke and what I changed. [Rows](docs/figures/worker-frozen.json)
+
 ## What is in the repository
 
 | Path | Language | What it does |
@@ -72,6 +85,7 @@ On Windows, or with a real Ollama worker, follow the [setup guide](docs/runbooks
 | [`services/causal-observer`](services/causal-observer) | Go | Reads the log and reports what was decided |
 | [`services/experiment-engine`](services/experiment-engine) | Python | Sequential test and doubly robust effect estimator |
 | [`benchmarks`](benchmarks) | Python | Workloads, runner and recorded runs |
+| [`system`](system) | Compose, Python | DocMind and the gateway as one system, with load and failure tests |
 
 ## Bugs and measurements
 
@@ -85,10 +99,11 @@ On Windows, or with a real Ollama worker, follow the [setup guide](docs/runbooks
 
 ## Limits
 
-- Scored routing is the default, but it needs the cache oracle running. Until the oracle has taken five measurements, about 75 seconds, the gateway uses round-robin.
+- Scored routing is the default, but it needs the cache oracle running. Until the oracle has taken five measurements, about 75 seconds, the gateway picks the worker with the shortest expected wait.
 - Two of the four score inputs, predicted latency and service class, are still [constants](services/cache-oracle/src/stratum_oracle/api.py). The weights are fixed, and the LinUCB learner in the router crate is not connected.
 - Prompt matching works on 64-byte blocks, so a prompt shorter than that never matches. The gateway cannot see when a worker drops something from its cache.
-- The gateway listens on loopback only and does not validate tokens.
+- Several gateways can share the same workers, but they do not see each other's load, so a client should use one at a time.
+- The gateway listens on loopback unless `STRATUM_BIND_ADDRESS` says otherwise, and does not validate tokens.
 - [Scope](docs/SCOPE.md) lists what is deferred.
 
 ### The 11-day experiment

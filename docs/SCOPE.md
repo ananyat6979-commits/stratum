@@ -35,7 +35,7 @@ removal list and reasoning.
 
 Round-robin maintains a counter. A fresh router reproduces worker choices when
 the initial counter, worker order and request sequence match. Each choice is
-made while holding the log's write lock, so log order is routing order even
+made while the log hands out its place, so log order is routing order even
 under concurrent requests.
 An arbitrary slice of a live log cannot establish that initial state.
 

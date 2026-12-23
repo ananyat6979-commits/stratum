@@ -9,8 +9,9 @@
 //!    which internally calls `sla::assign_sla_class`)
 //! 5. Check the rate limiter for that SLA class, reject with 429 if exhausted
 //! 6. Build the `InferenceRequest` proto (signs `replay_key` from raw bytes)
-//! 7. Choose a worker, or wait in line for one, commit the decision to the event
-//!    log and dispatch. If that worker fails, do the same once more with another
+//! 7. Choose a worker, or wait in line for one, and dispatch while the decision
+//!    is written to the event log. If that worker fails, do the same once more
+//!    with another. Reply once every decision is on disk, see ADR-017
 //!
 //! # Why raw bytes are read manually, not via Axum's `Json<T>` extractor
 //! `Json<T>` parses and discards the raw bytes in one step. ADR-003 requires
@@ -28,6 +29,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use prometheus::HistogramTimer;
 use serde_json::json;
 use tokio::sync::watch;
 use tracing::Instrument;
@@ -37,7 +39,7 @@ use stratum_router::backpressure::{BackpressureController, RouterSlaClass};
 use stratum_router::cache_hit_index::DEFAULT_MAX_BLOCKS;
 use stratum_router::http_signals_provider::HttpSignalsProvider;
 use stratum_router::router::{
-    route_and_log, RoundRobinRouter, RouterError, RouterStrategy, RoutingDecision, WorkerSpec,
+    route_and_reserve, RoundRobinRouter, RouterError, RouterStrategy, RoutingDecision, WorkerSpec,
 };
 use stratum_router::semantic_router::SemanticRouter;
 use stratum_router::worker_registry::{InFlightGuard, WorkerEntry, WorkerRegistry};
@@ -467,14 +469,24 @@ impl From<RouterError> for SelectError {
     }
 }
 
-/// A worker for one request, and what counts the request against it.
-type Selection = Result<(RoutingDecision, Option<InFlightGuard>), SelectError>;
+/// A worker for one request.
+struct Choice {
+    decision: RoutingDecision,
+    /// Its place in the event log.
+    logged_at: u64,
+    /// Counts the request against the worker.
+    in_flight: Option<InFlightGuard>,
+    /// Runs until the choice is on disk.
+    timer: HistogramTimer,
+}
 
-/// Choose a worker, log the decision and count the request against the worker.
-/// Workers in `tried` already failed this request. A second choice is a second
-/// decision in the log, under the same replay key.
+type Selection = Result<Choice, SelectError>;
+
+/// Choose a worker, give the decision its place in the log and count the request
+/// against the worker. Workers in `tried` already failed this request. A second
+/// choice is a second decision in the log, under the same replay key.
 ///
-/// Blocks on a disk commit, so call it from a blocking thread.
+/// Waits for locks, so call it from a blocking thread.
 ///
 /// ingress_event_id=0 for now, this gateway does not yet write a
 /// RequestIngressEvent to the log before routing (that's the full
@@ -489,12 +501,18 @@ fn select_worker(state: &AppState, replay_key: &str, prompt: &str, tried: &[Stri
     };
     let route = |workers: &[WorkerSpec]| {
         let router = state.router.as_ref();
-        let _timer = state.metrics.time_decision();
-        route_and_log(router, replay_key, prompt, 0u128, workers, &state.event_log)
-            .map(|(decision, _event)| decision)
+        let timer = state.metrics.time_decision();
+        route_and_reserve(router, replay_key, prompt, 0u128, workers, &state.event_log).map(
+            |(decision, event)| Choice {
+                decision,
+                logged_at: event.lamport_ts,
+                in_flight: None,
+                timer,
+            },
+        )
     };
     let Some(registry) = &state.worker_registry else {
-        return Ok((route(&untried(state.workers.clone()))?, None));
+        return Ok(route(&untried(state.workers.clone()))?);
     };
 
     let _turn = state.dispatch_turn.lock().unwrap();
@@ -503,9 +521,9 @@ fn select_worker(state: &AppState, replay_key: &str, prompt: &str, tried: &[Stri
     if workers.is_empty() && !untried(registry.routable_workers()).is_empty() {
         return Err(SelectError::AtCapacity);
     }
-    let decision = route(&workers)?;
-    let in_flight = registry.track_dispatch(&decision.worker.worker_id);
-    Ok((decision, in_flight))
+    let mut choice = route(&workers)?;
+    choice.in_flight = registry.track_dispatch(&choice.decision.worker.worker_id);
+    Ok(choice)
 }
 
 /// Run [`select_worker`] on a thread that may block.
@@ -519,10 +537,27 @@ async fn look_for_worker(
     let (replay_key, prompt) = (replay_key.to_string(), prompt.to_string());
     let tried = tried.to_vec();
     tokio::task::spawn_blocking(move || select_worker(&state, &replay_key, &prompt, &tried))
-        .instrument(tracing::info_span!("route_and_log"))
+        .instrument(tracing::info_span!("choose_worker"))
         .await
         // A panic leaves the locks it held unusable, so it is as final as a failed write.
         .unwrap_or_else(|panic| Err(SelectError::Broken(panic.to_string())))
+}
+
+/// Return once the choice at this place in the log is on disk.
+async fn write_choice(
+    state: &AppState,
+    logged_at: u64,
+    timer: HistogramTimer,
+) -> Result<(), String> {
+    let log = Arc::clone(&state.event_log);
+    tokio::task::spawn_blocking(move || {
+        let _timer = timer;
+        log.write_until(logged_at)
+    })
+    .instrument(tracing::info_span!("write_choice"))
+    .await
+    .map_err(|panic| panic.to_string())?
+    .map_err(|e| format!("event log error: {e}"))
 }
 
 /// Choose a worker. If every worker is busy, wait in line for the next free one,
@@ -588,6 +623,17 @@ fn refuse(status: StatusCode, retry_after: Duration, body: serde_json::Value) ->
         Json(body),
     )
         .into_response()
+}
+
+/// Refuse a request that cannot be logged, and ask for a restart.
+fn refuse_unlogged(state: &AppState, error: &str) -> Response {
+    tracing::error!(error, "no choice can be logged until the gateway restarts");
+    state.broken.send_replace(true);
+    refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        PROBE_INTERVAL,
+        json!({ "error": format!("routing failed: {error}") }),
+    )
 }
 
 /// Why a worker call produced no completed generation.
@@ -847,10 +893,10 @@ async fn complete_chat(
             worker_time,
         )
         .await;
-        // The guard lives until the call ends, so a disconnected client is
+        // The guard in it lives until the call ends, so a disconnected client is
         // uncounted too.
-        let (routing_decision, in_flight) = match selection {
-            Ok(selected) => selected,
+        let choice = match selection {
+            Ok(choice) => choice,
             Err(SelectError::AtCapacity) => {
                 tracing::warn!("request rejected: every worker is busy and the line is full");
                 let registry = state.worker_registry.as_ref();
@@ -874,40 +920,42 @@ async fn complete_chat(
                     json!({ "error": "routing failed: no workers available for routing" }),
                 );
             }
-            Err(SelectError::Broken(e)) => {
-                tracing::error!(error = %e, "no worker can be chosen until the gateway restarts");
-                state.broken.send_replace(true);
-                return refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    PROBE_INTERVAL,
-                    json!({ "error": format!("routing failed: {e}") }),
-                );
-            }
+            Err(SelectError::Broken(e)) => return refuse_unlogged(state, &e),
         };
 
+        let routing_decision = choice.decision;
         let worker = &routing_decision.worker;
-        let timer = DispatchTimer::start(&state.metrics, &worker.worker_id);
-        let mut is_first_part = true;
-        let on_part = || {
-            if std::mem::take(&mut is_first_part) {
-                timer.first_part();
-            }
-            if let Some(in_flight) = &in_flight {
-                in_flight.record_part();
-            }
+        let call = async {
+            let timer = DispatchTimer::start(&state.metrics, &worker.worker_id);
+            let mut is_first_part = true;
+            let on_part = || {
+                if std::mem::take(&mut is_first_part) {
+                    timer.first_part();
+                }
+                if let Some(in_flight) = &choice.in_flight {
+                    in_flight.record_part();
+                }
+            };
+            let result = call_worker(state, worker, &worker_payload, on_part)
+                .instrument(tracing::info_span!(
+                    "worker_generate",
+                    otel.kind = "client",
+                    stratum.routed_to_worker = %worker.worker_id,
+                ))
+                .await;
+            let call_time = timer.finish(
+                result
+                    .as_ref()
+                    .map_or_else(|e| e.outcome(), |_| "completed"),
+            );
+            Ok((result, call_time))
         };
-        let result = call_worker(state, worker, &worker_payload, on_part)
-            .instrument(tracing::info_span!(
-                "worker_generate",
-                otel.kind = "client",
-                stratum.routed_to_worker = %worker.worker_id,
-            ))
-            .await;
-        let call_time = timer.finish(
-            result
-                .as_ref()
-                .map_or_else(|e| e.outcome(), |_| "completed"),
-        );
+        // The worker need not wait for the disk, but the client does.
+        let write = write_choice(state, choice.logged_at, choice.timer);
+        let (result, call_time) = match tokio::try_join!(write, call) {
+            Ok(((), called)) => called,
+            Err(e) => return refuse_unlogged(state, &e),
+        };
         *worker_time += call_time;
         if let (Ok(generation), Some(registry)) = (&result, &state.worker_registry) {
             // Only a completed generation shows that the worker is healthy.
@@ -998,6 +1046,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use redb::{backends::InMemoryBackend, Database, StorageBackend};
     use tower::ServiceExt; // for `oneshot`
 
     fn test_state() -> AppState {
@@ -1441,34 +1490,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_slow_log_commit_does_not_stall_other_tasks() {
-        let state = test_state_with_unreachable_worker();
-        let log = Arc::clone(&state.event_log);
-        let (locked, log_is_locked) = tokio::sync::oneshot::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        // Stand in for a slow disk by holding the log's write lock.
-        let holder = std::thread::spawn(move || {
-            log.append_with(1, vec![], || {
-                locked.send(()).expect("test is waiting");
-                released.recv().expect("test releases the log");
-                Ok::<_, stratum_replay::event_log::EventLogError>(((), vec![]))
-            })
-        });
-        log_is_locked.await.expect("log locked");
-
-        let body = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
-        let request = tokio::spawn(build_router(state).oneshot(json_request(body, None)));
-        // On this single thread, the timer can only fire if the request yields.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!request.is_finished());
-
-        release.send(()).expect("log holder is waiting");
-        let response = request.await.expect("request task").expect("response");
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        holder.join().expect("log holder").expect("append");
-    }
-
     #[tokio::test]
     async fn requests_over_the_in_flight_limit_are_refused_until_one_finishes() {
         let release = Arc::new(tokio::sync::Notify::new());
@@ -1763,6 +1784,97 @@ mod tests {
             assert_eq!(response.status(), expected);
         }
         assert!(*broken.borrow_and_update());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Disk {
+        Works,
+        Stuck,
+        Full,
+    }
+
+    #[derive(Debug)]
+    struct TestDisk {
+        data: InMemoryBackend,
+        condition: Arc<Mutex<Disk>>,
+    }
+
+    impl StorageBackend for TestDisk {
+        fn len(&self) -> std::io::Result<u64> {
+            self.data.len()
+        }
+        fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            self.data.read(offset, len)
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.data.set_len(len)
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            self.data.write(offset, data)
+        }
+        fn sync_data(&self, _eventual: bool) -> std::io::Result<()> {
+            loop {
+                match *self.condition.lock().unwrap() {
+                    Disk::Works => return Ok(()),
+                    Disk::Full => return Err(std::io::ErrorKind::StorageFull.into()),
+                    Disk::Stuck => {}
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// One worker, and a gateway that logs to a disk under the test's control.
+    fn state_with_test_disk(worker: &str) -> (Arc<Mutex<Disk>>, AppState) {
+        let condition = Arc::new(Mutex::new(Disk::Works));
+        let disk = TestDisk {
+            data: InMemoryBackend::new(),
+            condition: Arc::clone(&condition),
+        };
+        let database = Database::builder().create_with_backend(disk).unwrap();
+        let mut state = two_worker_state(worker.into(), worker.into());
+        state.event_log = Arc::new(AppendOnlyEventLog::in_database(database, "test-node").unwrap());
+        (condition, state)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_disk_delays_the_answer_but_not_the_question() {
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let asked_worker = Arc::clone(&asked);
+        let answer = move || {
+            asked_worker.notify_one();
+            async { r#"{"response":"hello","done":true}"# }
+        };
+        let worker = start_worker(Router::new().route("/api/generate", post(answer))).await;
+        let (disk, state) = state_with_test_disk(&worker);
+        *disk.lock().unwrap() = Disk::Stuck;
+
+        // The worker runs on this thread too, so the request must not block it.
+        let request = tokio::spawn(build_router(state.clone()).oneshot(json_request(HELLO, None)));
+        let question = tokio::time::timeout(Duration::from_secs(5), asked.notified()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let is_answered = request.is_finished();
+        *disk.lock().unwrap() = Disk::Works;
+        question.expect("the question reaches the worker");
+        assert!(!is_answered);
+
+        let response = request.await.expect("request task").expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.event_log.len().expect("log length"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_choice_that_cannot_be_written_is_refused_before_the_worker_answers() {
+        let silent = || std::future::pending::<StatusCode>();
+        let worker = start_worker(Router::new().route("/api/generate", post(silent))).await;
+        let (disk, state) = state_with_test_disk(&worker);
+        *disk.lock().unwrap() = Disk::Full;
+        let request = build_router(state.clone()).oneshot(json_request(HELLO, None));
+        let response = tokio::time::timeout(Duration::from_secs(5), request).await;
+        let response = response.expect("a refusal at once").expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        assert!(*state.broken.borrow());
     }
 
     #[tokio::test]

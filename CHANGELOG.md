@@ -18,7 +18,7 @@ Stratum has no tagged release yet. Entries are grouped by date.
 - Requests are admitted by their own service class. A refused request gets 429 instead of 503.
 - Semantic routing accounts for load and rotates between equal workers.
 - Decisions are logged in the order they were made, under the configured node ID.
-- Log commits no longer block the async threads.
+- Log commits no longer block the async threads, and a question no longer waits for them. Only its answer does.
 - Failed or missing oracle measurements read as full pressure and do not count toward warm-up.
 - The oracle reads the current and the older vLLM cache metric.
 - The load generator counts a stall once per affected request, and arrivals follow a Poisson process.

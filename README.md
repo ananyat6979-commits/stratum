@@ -1,6 +1,6 @@
 # Stratum
 
-Stratum is a gateway that sits in front of Ollama-compatible LLM workers and picks which one gets each request. It writes the choice and the reason to an ordered log before the request leaves, and a separate tool reads the log back. I built it to compare routing strategies on a local machine.
+Stratum is a gateway that sits in front of Ollama-compatible LLM workers and picks which one gets each request. It writes the choice and the reason to an ordered log before the answer leaves, and a separate tool reads the log back. I built it to compare routing strategies on a local machine.
 
 [Architecture](ARCHITECTURE.md) · [Engineering review](docs/ENGINEERING_REVIEW.md) · [Scope](docs/SCOPE.md) · [Decision records](docs/adr) · [CI](https://github.com/ananyat6979-commits/Stratum/actions/workflows/ci.yml)
 

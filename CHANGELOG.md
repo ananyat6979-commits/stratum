@@ -35,7 +35,7 @@ Stratum has no tagged release yet. Entries are grouped by date.
 - `stratum-gateway drain WORKER` lets a worker finish its requests before a restart, and `resume` puts it back in service.
 - `STRATUM_EVENT_LOG_MAX_EVENTS`, to keep only the latest events. Without it the event log grows until the disk is full.
 - Metrics for the time to choose a worker and log the choice, for the time to a first token, and for the length of the line.
-- A two-backend routing experiment with a pilot, a fixed sample size, and a Kaggle notebook for two T4 GPUs.
+- A two-backend routing experiment with a pilot, a fixed sample size, and a Kaggle notebook for two T4 GPUs. The [first result](benchmarks/results/two_backends_2026-12-23) is included.
 - `STRATUM_PREFIX_BLOCKS` sets how many prompt blocks the router remembers per worker.
 - A limit on unfinished requests per worker, `STRATUM_MAX_IN_FLIGHT`.
 - `STRATUM_NODE_ID`, recorded with each logged decision.

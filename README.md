@@ -110,7 +110,7 @@ Over all tests with one of them down, the first version answered 85% of the ques
 
 I compared the two strategies over 11 days and 2,000 completed request pairs and detected no latency difference. The run cannot say whether cache-aware routing helps, because both workers appear to have shared one Ollama instance, and either choice would have reached the same cache. The saved checkpoint does not record worker addresses, so I cannot confirm that from the data. Another 2,088 pairs were skipped after failed requests. [Checkpoint](benchmarks/harness/phase2_full_run.json) · [Earlier analysis](docs/ENGINEERING_REVIEW.md#interpreting-the-cpu-experiment)
 
-The [replacement experiment](benchmarks/harness/two_backend.py) refuses to start unless the two workers have separate caches. It has not been run on real hardware yet.
+The [replacement experiment](benchmarks/harness/two_backend.py) refuses to start unless the two workers have separate caches. On two T4 GPUs, with eight long shared beginnings, semantic routing cut mean latency by 22% against round robin (95% interval 18% to 26%, ten pairs of runs). With no shared beginnings there was no difference. The setup was chosen so that caching could matter. [Result and limits](benchmarks/results/two_backends_2026-12-23)
 
 ## Run the tests
 

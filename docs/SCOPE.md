@@ -241,7 +241,8 @@ to both strategies in turn, so the second request could reuse what the first had
 cached. The order alternated, so this favoured neither strategy, but it would
 hide a difference between them. Read this result as uninformative
 about cache-aware routing. A rerun needs two separate model servers, prompts with
-long shared beginnings, and worker URLs stored with the results.
+long shared beginnings, and worker URLs stored with the results. That was done on
+2026-12-23, with a [positive result](../benchmarks/results/two_backends_2026-12-23).
 
 **What this result does not rule out**: a real effect at a different
 workload shape (heavier prompt repetition, larger models where
@@ -331,6 +332,11 @@ the edge of distinguishability, it sits well inside the range a true
 zero effect would routinely produce.
 
 ### Should this be re-run with GPU compute, for example on Kaggle
+
+**Update, 2026-12-23.** A [shorter experiment on Kaggle](../benchmarks/results/two_backends_2026-12-23)
+answered the question after all. It compared pairs of 150 second blocks, which
+fits in one session. The answer below is the original one, about repeating the
+11-day design.
 
 No, and the reason is structural, not a matter of convenience. The
 documented severity of this machine's latency variance is attributed

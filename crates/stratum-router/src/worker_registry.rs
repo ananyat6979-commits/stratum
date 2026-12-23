@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::futures::Notified;
+use tokio::sync::{watch, Notify};
 
 use crate::router::WorkerSpec;
 
@@ -114,18 +115,22 @@ struct Work {
 
 /// Counts one dispatched request until dropped, including on cancellation.
 #[derive(Debug)]
-pub struct InFlightGuard(Arc<Work>);
+pub struct InFlightGuard {
+    work: Arc<Work>,
+    changes: Arc<Notify>,
+}
 
 impl InFlightGuard {
     /// Record that the worker sent a part of this request's answer.
     pub fn record_part(&self) {
-        *self.0.last_part.lock().unwrap() = Instant::now();
+        *self.work.last_part.lock().unwrap() = Instant::now();
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.work.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.changes.notify_waiters();
     }
 }
 
@@ -206,6 +211,8 @@ pub struct WorkerRegistry {
     workers: RwLock<BTreeMap<String, WorkerEntry>>,
     usual: RwLock<Option<Usual>>,
     stall_limit: OnceLock<Duration>,
+    /// Signalled when a worker may have become free.
+    changes: Arc<Notify>,
 }
 
 impl WorkerRegistry {
@@ -222,6 +229,12 @@ impl WorkerRegistry {
         } else {
             workers.insert(spec.worker_id.clone(), WorkerEntry::new(spec));
         }
+        self.changes.notify_waiters();
+    }
+
+    /// Resolves once a worker may have become free after this call.
+    pub fn next_change(&self) -> Notified<'_> {
+        self.changes.notified()
     }
 
     /// Deregister a worker by ID. Removes it from routing immediately.
@@ -243,13 +256,28 @@ impl WorkerRegistry {
     }
 
     /// Return the routable workers with fewer than `max_in_flight` unfinished
-    /// dispatches, in worker ID order.
-    pub fn workers_with_capacity(&self, max_in_flight: usize) -> Vec<WorkerSpec> {
-        let workers = self.workers.read().unwrap();
-        workers
-            .values()
-            .filter(|e| e.health.is_routable() && e.in_flight() < max_in_flight)
-            .map(|e| e.spec.clone())
+    /// dispatches, in worker ID order. One that is slow is left out if a busy worker
+    /// would answer sooner, even after the `waiting` requests in line for one. `None`
+    /// means that there is no line to wait in.
+    pub fn free_workers(&self, max_in_flight: usize, waiting: Option<usize>) -> Vec<WorkerSpec> {
+        let routable = self.routable_workers();
+        let ids: Vec<&str> = routable.iter().map(|w| w.worker_id.as_str()).collect();
+        let slowness = self.slowness(&ids);
+        let (free, busy): (Vec<_>, Vec<_>) = routable
+            .iter()
+            .zip(slowness)
+            .partition(|(w, _)| self.in_flight(&w.worker_id) < max_in_flight);
+        // Times are counted in answers of the fastest worker. In the time of one
+        // answer, the busy workers together free this many places.
+        let places = (busy.len() * max_in_flight) as f64;
+        let after_the_line = waiting.map_or(f64::INFINITY, |n| 1.0 + n as f64 / places);
+        let at_a_busy_worker = busy
+            .iter()
+            .map(|(_, slowness)| slowness * after_the_line)
+            .fold(f64::INFINITY, f64::min);
+        free.into_iter()
+            .filter(|(_, slowness)| *slowness <= at_a_busy_worker)
+            .map(|(worker, _)| worker.clone())
             .collect()
     }
 
@@ -260,7 +288,10 @@ impl WorkerRegistry {
             if entry.work.in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
                 entry.last_progress = Instant::now();
             }
-            InFlightGuard(Arc::clone(&entry.work))
+            InFlightGuard {
+                work: Arc::clone(&entry.work),
+                changes: Arc::clone(&self.changes),
+            }
         })
     }
 
@@ -272,10 +303,20 @@ impl WorkerRegistry {
 
     /// How long a new request would wait at each worker, counted in answers of
     /// the fastest one: the unfinished requests and the new one, times how much
-    /// slower the worker is. Two things show that: the speed of its latest answer,
-    /// and a time without any answer that is longer than a call usually takes. A
-    /// worker that shows neither counts as fast.
+    /// slower the worker is.
     pub fn expected_waits(&self, worker_ids: &[&str]) -> Vec<f64> {
+        let slowness = self.slowness(worker_ids);
+        worker_ids
+            .iter()
+            .zip(slowness)
+            .map(|(id, slowness)| (self.in_flight(id) + 1) as f64 * slowness)
+            .collect()
+    }
+
+    /// How many times slower than the fastest one each worker is. Two things show
+    /// that: the speed of its latest answer, and a time without any answer that is
+    /// longer than a call usually takes. A worker that shows neither counts as fast.
+    fn slowness(&self, worker_ids: &[&str]) -> Vec<f64> {
         let usual_seconds = self.usual_call_time().map(|time| time.as_secs_f64());
         let workers = self.workers.read().unwrap();
         let now = Instant::now();
@@ -294,16 +335,15 @@ impl WorkerRegistry {
                 let Some(entry) = workers.get(*id) else {
                     return 1.0;
                 };
-                let unfinished = entry.in_flight();
                 let measured = speed.map_or(1.0, |seconds| seconds / fastest);
                 let overdue = match usual_seconds {
-                    Some(usual) if unfinished > 0 => {
+                    Some(usual) if entry.in_flight() > 0 => {
                         (now - entry.last_progress).as_secs_f64() / usual
                     }
                     _ => 1.0,
                 };
                 let slowness = Some(measured.max(overdue)).filter(|&s| s >= SLOW_FACTOR);
-                (unfinished + 1) as f64 * slowness.unwrap_or(1.0)
+                slowness.unwrap_or(1.0)
             })
             .collect()
     }
@@ -367,8 +407,8 @@ impl WorkerRegistry {
         stalled
     }
 
-    /// How long a call usually takes, queueing included. A place in a full queue
-    /// frees up within about that time.
+    /// How long a call usually takes. A busy worker is free again within about that
+    /// time.
     pub fn usual_call_time(&self) -> Option<Duration> {
         let usual = self.usual.read().unwrap();
         usual
@@ -393,6 +433,7 @@ impl WorkerRegistry {
                 entry.set_health(WorkerHealth::Degraded);
                 entry.consecutive_failures = DEGRADED_AFTER_FAILURES;
                 entry.last_progress = entry.last_health_update;
+                self.changes.notify_waiters();
                 true
             }
             _ => false,
@@ -564,6 +605,41 @@ mod tests {
 
         registry.record_completion("slow", "m", Duration::ZERO, Some(0.2));
         assert_eq!(registry.expected_waits(&ids), [2.0; 4]);
+    }
+
+    #[test]
+    fn a_slow_worker_is_left_out_while_a_busy_one_would_answer_sooner() {
+        let registry = WorkerRegistry::new();
+        ["fast", "slow"]
+            .iter()
+            .for_each(|id| registry.register(spec(id)));
+        let minute = Duration::from_secs(60);
+        registry.record_completion("fast", "m", minute, Some(0.02));
+        registry.record_completion("slow", "m", minute, Some(0.1));
+        assert_eq!(registry.free_workers(2, Some(0)).len(), 2, "both are idle");
+
+        let _calls = [(); 2].map(|()| registry.track_dispatch("fast"));
+        assert!(registry.free_workers(2, Some(1)).is_empty());
+        assert_eq!(registry.free_workers(2, None), vec![spec("slow")]);
+        // Five answers take the fast worker as long as one takes the slow one. Two
+        // at once, it is through a line of eight after four and answers in one more.
+        assert!(registry.free_workers(2, Some(7)).is_empty());
+        assert_eq!(registry.free_workers(2, Some(8)), vec![spec("slow")]);
+    }
+
+    #[tokio::test]
+    async fn a_free_place_and_a_returned_worker_are_announced() {
+        let registry = WorkerRegistry::new();
+        registry.register(spec("worker-0"));
+        let call = registry.track_dispatch("worker-0");
+        let freed = registry.next_change();
+        drop(call);
+        freed.await;
+
+        registry.set_health("worker-0", WorkerHealth::Unavailable);
+        let returned = registry.next_change();
+        assert!(registry.readmit(&spec("worker-0")));
+        returned.await;
     }
 
     #[test]

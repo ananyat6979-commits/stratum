@@ -70,5 +70,6 @@ async fn a_request_keeps_the_callers_trace_and_is_counted() {
     assert!(text
         .contains("stratum_worker_dispatches_total{outcome=\"completed\",worker=\"worker-0\"} 1"));
     assert!(text.contains("stratum_first_token_seconds_count{worker=\"worker-0\"} 1"));
+    assert!(text.contains("stratum_requests_waiting 0"));
     worker.abort();
 }

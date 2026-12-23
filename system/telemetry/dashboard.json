@@ -372,7 +372,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "Answer time",
-      "description": "From DocMind receiving the question to its reply. Answered questions only.",
+      "description": "From DocMind receiving the question to its reply, answered questions only. The first word is counted from the call to a worker, so it shows how long reading the passages takes.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -402,6 +402,15 @@
           },
           "expr": "histogram_quantile(0.95, sum by (le) (rate(docmind_request_duration_seconds_bucket{route=\"/query\",status=\"200\"}[1m])))",
           "legendFormat": "95% within"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(stratum_first_token_seconds_bucket[1m])))",
+          "legendFormat": "first word, 95% within"
         }
       ],
       "fieldConfig": {
@@ -449,6 +458,21 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "first.*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#fbb315"
+                }
+              }
+            ]
           }
         ]
       },
@@ -466,8 +490,8 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Unfinished calls per worker",
-      "description": "Includes calls waiting for a slot. The gateway refuses new work when every worker is at STRATUM_MAX_IN_FLIGHT.",
+      "title": "Questions at each worker, and in line",
+      "description": "A question waits in line in the gateway while every worker is busy. When the line is full too, the gateway refuses the next one.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -488,6 +512,15 @@
           },
           "expr": "sum by (worker) (stratum_worker_in_flight)",
           "legendFormat": "{{worker}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(stratum_requests_waiting)",
+          "legendFormat": "in line"
         }
       ],
       "fieldConfig": {
@@ -532,6 +565,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "#e76624"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "in line"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#fbb315"
                 }
               }
             ]

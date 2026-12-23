@@ -1,8 +1,9 @@
 name: System
 
-# Builds DocMind and the gateway, starts everything with one command, and
-# breaks a worker while questions arrive. The full measurement takes about an
-# hour, so it runs only when asked for from the Actions tab.
+# Builds DocMind and the gateway, starts everything with one command, and breaks
+# four parts of it while questions arrive. A missed service target fails the
+# check. The full measurement takes over an hour, so it runs only when asked for
+# from the Actions tab.
 on:
   pull_request:
     branches: [main]
@@ -19,7 +20,7 @@ concurrency:
 jobs:
   check:
     if: github.event_name == 'pull_request'
-    name: Start, ask, lose a worker
+    name: Start it and break it
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -29,10 +30,11 @@ jobs:
       - uses: astral-sh/setup-uv@v3
       - name: Start the system
         run: docker compose up --build --wait --wait-timeout 300
-      - name: Lose one worker under load
+      - name: Break four parts under load
         run: |
-          uv run system/bench.py faults --mode stand-in --capacity 16 --only worker_stopped --out result.json
+          uv run system/bench.py faults --mode stand-in --capacity 16 --only worker_stopped worker_hung gateway_stopped database_frozen --out result.json
           uv run system/bench.py table result.json | tee -a "$GITHUB_STEP_SUMMARY"
+          uv run system/bench.py check result.json
       - name: Show logs
         if: failure()
         run: docker compose logs --tail 100
@@ -41,7 +43,7 @@ jobs:
     if: github.event_name != 'pull_request'
     name: Measure (${{ matrix.mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -51,13 +53,12 @@ jobs:
             rates: 4 8 12 14 16 20
             step_seconds: 40
             capacity: 16
-            only: worker_stopped worker_frozen worker_slow database_away overload
           - mode: model
             files: system/compose.yml
             rates: 0.02 0.04 0.06 0.08
             step_seconds: 300
             capacity: 0.06
-            only: worker_stopped worker_frozen overload
+            faults: --only worker_stopped worker_frozen worker_hung gateway_stopped overload
     env:
       COMPOSE_FILE: ${{ matrix.files }}
     steps:
@@ -70,7 +71,7 @@ jobs:
       - name: Break each part
         run: >
           uv run system/bench.py faults --mode ${{ matrix.mode }} --capacity ${{ matrix.capacity }}
-          --only ${{ matrix.only }} --out results/${{ matrix.mode }}-faults.json
+          ${{ matrix.faults }} --out results/${{ matrix.mode }}-faults.json
       - name: Summarise
         if: always()
         run: uv run system/bench.py table results/*.json | tee -a "$GITHUB_STEP_SUMMARY"

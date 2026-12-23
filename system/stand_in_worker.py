@@ -84,8 +84,12 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         text = answer(body["prompt"])
-        counts = {"prompt_eval_count": len(body["prompt"]) // 4, "eval_count": len(text) // 4}
-        self.reply(200, {"model": body["model"], "response": text, "done": True, **counts})
+        report = {
+            "prompt_eval_count": len(body["prompt"]) // 4,
+            "eval_count": len(text) // 4,
+            "eval_duration": int(self.server.seconds * 1e9),
+        }
+        self.reply(200, {"model": body["model"], "response": text, "done": True, **report})
 
     def generate(self) -> bool:
         """Wait for a slot, then hold it. False if the caller left first."""

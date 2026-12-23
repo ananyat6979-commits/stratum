@@ -7,13 +7,14 @@
     uv run system/bench.py ramp   --mode stand-in --out ramp.json
     uv run system/bench.py faults --mode stand-in --out faults.json
     uv run system/bench.py table  ramp.json faults.json
+    uv run system/bench.py check  faults.json
 
 Questions arrive at random times around a fixed average rate, whether or not
 earlier ones have finished. Every time is measured from the scheduled arrival,
 so a stalled system cannot hide its delays by slowing the test down.
 
 Each question ends in one of three ways:
-- answered: DocMind returned a draft
+- answered: DocMind returned a draft, which `drafts` in the results sorts by kind
 - refused:  a 429 or 503 that says when to retry
 - failed:   anything else, including a 503 without a retry time
 """
@@ -40,11 +41,12 @@ import httpx
 
 HERE = Path(__file__).resolve().parent
 API = "http://127.0.0.1:8000"
-GATEWAY = "http://127.0.0.1:8080"
+GATEWAYS = ("http://127.0.0.1:8080", "http://127.0.0.1:8081")
 WORKER_1 = "http://127.0.0.1:9001"
 HEADERS = {"X-API-Key": "local-demo-key"}
 CLIENT_TIMEOUT_SECONDS = 150.0  # longer than any query deadline used here
 SETTLE_TIMEOUT_SECONDS = 180.0
+HUNG_SECONDS = 1e6  # a stand-in this slow accepts calls and never finishes one
 
 # Service targets, fixed before the first measurement.
 MIN_ANSWERED = 0.99
@@ -52,6 +54,9 @@ MAX_REFUSAL_SECONDS = 1.0
 MAX_OVERHEAD_SECONDS = 0.025  # also a bucket edge in the gateway's histogram
 MIN_WITHIN_OVERHEAD = 0.95
 MAX_RECOVERY_SECONDS = 30.0
+
+# In these tests nothing that is left can answer every question, so refusing is right.
+MAY_REFUSE = ("workers_stopped", "database_away", "database_frozen", "overload")
 
 # Every question is about a document that load_library.py loads.
 QUESTIONS = (
@@ -76,6 +81,7 @@ class Row:
     latency: float
     status: str
     kind: str
+    draft: str = ""
 
 
 @dataclass(frozen=True)
@@ -85,20 +91,28 @@ class Event:
     action: Callable[[], Awaitable[None]]
 
 
+def draft_kind(reply: dict[str, Any]) -> str:
+    """What the person sees. DocMind holds a draft back for review when a check of it fails."""
+    if reply["release_state"] == "held":
+        return "held"
+    return "found_nothing" if reply["abstained"] else "quoted"
+
+
 async def ask(client: httpx.AsyncClient, question: str, at: float, start: float) -> Row:
     await asyncio.sleep(max(0.0, start + at - time.monotonic()))
+    draft = ""
     try:
         response = await client.post(f"{API}/query", json={"question": question})
         status = str(response.status_code)
         if response.status_code == 200:
-            kind = "answered"
+            kind, draft = "answered", draft_kind(response.json())
         elif response.status_code in (429, 503) and "retry-after" in response.headers:
             kind = "refused"
         else:
             kind = "failed"
     except httpx.HTTPError as error:
         status, kind = type(error).__name__, "failed"
-    return Row(at, time.monotonic() - start - at, status, kind)
+    return Row(at, time.monotonic() - start - at, status, kind, draft)
 
 
 async def run_load(
@@ -155,46 +169,62 @@ def summarize(rows: list[Row]) -> dict[str, Any]:
         "refusal_seconds_p95": percentile(refused, 0.95),
         "failure_seconds_p95": percentile(failed, 0.95),
         "statuses": dict(sorted(Counter(row.status for row in rows).items())),
+        "drafts": dict(sorted(Counter(row.draft for row in rows if row.draft).items())),
     }
 
 
 def scrape() -> dict[str, float]:
-    text = httpx.get(f"{GATEWAY}/metrics", timeout=10, trust_env=False).text
-    samples = (line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))
-    return {name: float(value) for name, value in samples}
+    """The counters of every gateway. One that is stopped or frozen gives none."""
+    found: dict[str, float] = {}
+    for gateway in GATEWAYS:
+        try:
+            text = httpx.get(f"{gateway}/metrics", timeout=2, trust_env=False).text
+        except httpx.TransportError:
+            continue
+        samples = (line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))
+        found |= {f"{gateway} {name}": float(value) for name, value in samples}
+    return found
 
 
 def gateway_report(before: dict[str, float], after: dict[str, float]) -> dict[str, Any]:
-    """What the gateway counted between two scrapes."""
+    """What the gateways counted between two scrapes."""
 
     def total(pattern: str) -> dict[str, float]:
-        grown = ((name, after[name] - before.get(name, 0.0)) for name in after)
+        # A counter lower than before belongs to a gateway that restarted at zero.
+        grown = (
+            (name, value - before.get(name, 0.0) if value >= before.get(name, 0.0) else value)
+            for name, value in after.items()
+        )
         return {name: value for name, value in grown if value and re.search(pattern, name)}
 
-    replies = 'overhead_seconds_{}{{.*status="200"'
-    counted = sum(total(replies.format("count")).values())
-    within = sum(
-        value
-        for name, value in total(replies.format("bucket")).items()
-        if f'le="{MAX_OVERHEAD_SECONDS}"' in name
-    )
-    dispatches = {
-        re.sub(r'.*outcome="(\w+)",worker="([\w-]+)".*', r"\2 \1", name): int(value)
-        for name, value in total(r"^stratum_worker_dispatches_total").items()
-    }
+    def within_limit(histogram: str, labels: str = "") -> float | None:
+        counted = sum(total(f"{histogram}_count{labels}").values())
+        edge = f'.*le="{MAX_OVERHEAD_SECONDS}"'
+        within = sum(total(f"{histogram}_bucket{labels}{edge}").values())
+        return round(within / counted, 4) if counted else None
+
+    dispatches: Counter[str] = Counter()
+    for name, value in total("stratum_worker_dispatches_total").items():
+        dispatches[re.sub(r'.*outcome="(\w+)",worker="([\w-]+)".*', r"\2 \1", name)] += int(value)
     return {
-        "within_25_ms": round(within / counted, 4) if counted else None,
+        "within_25_ms": within_limit("gateway_overhead_seconds", '{.*status="200"'),
+        "decisions_within_25_ms": within_limit("stratum_decision_seconds"),
         "worker_calls": dict(sorted(dispatches.items())),
     }
 
 
-async def settle() -> None:
-    """Wait until no worker call is left over from the last test."""
+def gauge(name: str) -> list[float]:
+    return [value for series, value in scrape().items() if name in series]
+
+
+async def settle(routes: int) -> None:
+    """Wait until no worker call is left over from the last test, and until every
+    gateway can use every worker again. `routes` counts those pairs."""
     deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        busy = [v for k, v in scrape().items() if k.startswith("stratum_worker_in_flight")]
-        routable = [v for k, v in scrape().items() if k.startswith("stratum_worker_routable")]
-        if not any(busy) and all(routable):
+        if sum(gauge("stratum_worker_routable")) == routes and not any(
+            gauge("stratum_worker_in_flight")
+        ):
             return
         await asyncio.sleep(1)
     raise SystemExit(f"the system did not settle within {SETTLE_TIMEOUT_SECONDS:.0f} s")
@@ -203,9 +233,10 @@ async def settle() -> None:
 async def ramp(rates: list[float], seconds: float) -> dict[str, Any]:
     """Raise the rate until fewer than 99% of all questions are answered."""
     await run_load(rates[0], 5, seed=0)  # warm up, not measured
+    routes = len(gauge("stratum_worker_routable"))
     steps = []
     for number, rate in enumerate(rates, start=1):
-        await settle()
+        await settle(routes)
         before = scrape()
         rows, _ = await run_load(rate, seconds, seed=number)
         step = {"rate_per_second": rate, **summarize(rows)}
@@ -260,12 +291,23 @@ class Faults:
 
         return change
 
+    def child(self, service: str, signal: str) -> Callable[[], Awaitable[None]]:
+        """Signal the newest child of a container's main process: the one that runs
+        Ollama's model, or one of the two that serve DocMind's API."""
+        newest = "grep -l '^PPid:.1$' /proc/[0-9]*/status | cut -d/ -f3 | sort -n | tail -n 1"
+        return self.service("exec", "-T", service, "sh", "-c", f"kill -{signal} $({newest})")
+
     def all(self, usual_seconds: float) -> dict[str, tuple[Any, Any]]:
-        slow = (
-            (self.speed(usual_seconds * 10), self.speed(usual_seconds))
-            if self.mode == "stand-in"
-            else (self.cpus(0.2), self.cpus(os.cpu_count() or 1))
-        )
+        if self.mode == "stand-in":
+            slow = (self.speed(usual_seconds * 10), self.speed(usual_seconds))
+            hung = (self.speed(HUNG_SECONDS), self.speed(usual_seconds))
+        else:
+            slow = (self.cpus(0.2), self.cpus(os.cpu_count() or 1))
+            hung = (self.child("worker-1", "STOP"), self.child("worker-1", "CONT"))
+
+        async def nothing() -> None:
+            """The API replaces a server process that died by itself."""
+
         return {
             "worker_stopped": (
                 self.service("kill", "worker-1"),
@@ -276,18 +318,46 @@ class Faults:
                 self.service("unpause", "worker-1"),
             ),
             "worker_slow": slow,
+            "worker_hung": hung,
+            "workers_stopped": (
+                self.service("kill", "worker-0", "worker-1"),
+                self.service("start", "worker-0", "worker-1"),
+            ),
             "database_away": (
                 self.service("kill", "postgres"),
                 self.service("start", "postgres"),
+            ),
+            "database_frozen": (
+                self.service("pause", "postgres"),
+                self.service("unpause", "postgres"),
+            ),
+            "gateway_stopped": (
+                self.service("kill", "gateway-0"),
+                self.service("start", "gateway-0"),
+            ),
+            "gateway_frozen": (
+                self.service("pause", "gateway-0"),
+                self.service("unpause", "gateway-0"),
+            ),
+            "api_process_killed": (self.child("api", "KILL"), nothing),
+            "telemetry_away": (
+                self.service("kill", "telemetry"),
+                self.service("start", "telemetry"),
             ),
         }
 
 
 async def run_fault(
-    name: str, cause: Any, end: Any, rate: float, phase_seconds: tuple[float, float, float]
+    name: str,
+    cause: Any,
+    end: Any,
+    rate: float,
+    phase_seconds: tuple[float, float, float],
+    routes: int,
+    seed: int,
 ) -> dict[str, Any]:
-    before_s, during_s, after_s = phase_seconds
-    await settle()
+    before_s, during_s, _ = phase_seconds
+    await settle(routes)
     start_metrics = scrape()
     during_metrics: dict[str, dict[str, float]] = {}
 
@@ -300,12 +370,14 @@ async def run_fault(
         await end()
 
     events = (Event(before_s, "caused", begin), Event(before_s + during_s, "ended", finish))
-    rows, times = await run_load(rate, sum(phase_seconds), seed=7, events=events)
+    rows, times = await run_load(rate, sum(phase_seconds), seed, events)
     ended = times["ended"]
+    end_s = before_s + during_s
     phases = {
-        "before": [row for row in rows if row.at < before_s],
-        "during": [row for row in rows if before_s <= row.at < before_s + during_s],
-        "after": [row for row in rows if row.at >= before_s + during_s],
+        "before": [row for row in rows if row.at + row.latency < before_s],
+        # Questions in progress when the fault begins are hit by it too.
+        "during": [row for row in rows if row.at < end_s and row.at + row.latency >= before_s],
+        "after": [row for row in rows if row.at >= end_s],
     }
     late = [row.at + row.latency for row in phases["after"] if row.kind != "answered"]
     # Measured from the moment the fault ended to the last bad reply after it.
@@ -313,6 +385,7 @@ async def run_fault(
     last_good = bool(phases["after"]) and phases["after"][-1].kind == "answered"
     return {
         "fault": name,
+        "seed": seed,
         "rate_per_second": rate,
         "phase_seconds": list(phase_seconds),
         "recovery_seconds": recovery if last_good else None,
@@ -322,20 +395,30 @@ async def run_fault(
     }
 
 
-async def run_overload(rate: float, seconds: float) -> dict[str, Any]:
+async def run_overload(rate: float, seconds: float, routes: int, seed: int) -> dict[str, Any]:
     """Offer far more than the workers can do, then check normal service returns."""
-    await settle()
+    await settle(routes)
     before = scrape()
-    rows, _ = await run_load(rate, seconds, seed=8)
-    report = {"fault": "overload", "rate_per_second": rate, "during": summarize(rows)}
+    rows, _ = await run_load(rate, seconds, seed)
+    report = {
+        "fault": "overload",
+        "seed": seed,
+        "rate_per_second": rate,
+        "during": summarize(rows),
+    }
     report["gateway_during"] = gateway_report(before, scrape())
-    await settle()
-    rows, _ = await run_load(1, 10, seed=9)
+    await settle(routes)
+    rows, _ = await run_load(1, 10, seed)
     return {**report, "after": summarize(rows)}
 
 
 async def faults(
-    compose: list[str], mode: str, only: list[str], capacity: float, usual_seconds: float
+    compose: list[str],
+    mode: str,
+    only: list[str],
+    seed: int,
+    capacity: float,
+    usual_seconds: float,
 ) -> dict[str, Any]:
     # One worker alone must be able to carry the load, or losing the other
     # would fail for lack of capacity and show nothing about the software.
@@ -346,11 +429,13 @@ async def faults(
     found = Faults(compose, mode).all(usual_seconds)
     results = []
     await run_load(rate, 5, seed=0)  # warm up, not measured
+    routes = len(gauge("stratum_worker_routable"))
     for name in only or [*found, "overload"]:
         if name == "overload":
-            result = await run_overload(round(3 * capacity, 3), 30.0 if mode == "stand-in" else 120.0)
+            overload_seconds = 30.0 if mode == "stand-in" else 120.0
+            result = await run_overload(round(3 * capacity, 3), overload_seconds, routes, seed)
         else:
-            result = await run_fault(name, *found[name], rate, phases)
+            result = await run_fault(name, *found[name], rate, phases, routes, seed)
         results.append(result)
         print(json.dumps(result), flush=True)
     return {"capacity_per_second": capacity, "faults": results}
@@ -397,35 +482,85 @@ def seconds(value: float | None) -> str:
     return "-" if value is None else f"{value:.2f} s"
 
 
+def missed_targets(fault: dict[str, Any]) -> list[str]:
+    """Every service target that this test missed, in words. Refusing questions that
+    the rest of the system could have answered counts as a miss too."""
+    missed = []
+    if fault["fault"] != "overload":
+        recovery = fault["recovery_seconds"]
+        if recovery is None or recovery > MAX_RECOVERY_SECONDS:
+            missed.append(f"recovery: {'not seen' if recovery is None else seconds(recovery)}")
+    for phase in ("before", "during", "after"):
+        found = fault.get(phase)
+        if found is None:
+            continue
+        accepted = found["answered"] + found["failed"]
+        due = accepted if fault["fault"] in MAY_REFUSE and phase == "during" else found["offered"]
+        # Just after a fault, bad replies count against the recovery time instead.
+        recovering = phase == "after" and fault["fault"] != "overload"
+        if not recovering and found["answered"] < MIN_ANSWERED * due:
+            missed.append(f"{phase}: {found['answered']} of {due} answered")
+        refusal = found["refusal_seconds_p95"]
+        if refusal is not None and refusal > MAX_REFUSAL_SECONDS:
+            missed.append(f"{phase}: 95% of refusals within {seconds(refusal)}")
+    within = fault["gateway_during"]["within_25_ms"]
+    if within is not None and within < MIN_WITHIN_OVERHEAD:
+        missed.append(f"gateway under 25 ms: {percent(within)}")
+    return missed
+
+
+def check(paths: list[Path]) -> None:
+    """Exit with an error if any fault test missed a target."""
+    failed = False
+    for path in paths:
+        for fault in json.loads(path.read_text())["faults"]:
+            missed = missed_targets(fault)
+            failed |= bool(missed)
+            print(f"{fault['fault']} (seed {fault['seed']}): {'; '.join(missed) or 'targets met'}")
+    raise SystemExit(failed)
+
+
+def worst(values: list[float | None]) -> float | None:
+    return max((value for value in values if value is not None), default=None)
+
+
 def table(paths: list[Path]) -> None:
+    faults: list[dict[str, Any]] = []
     for path in paths:
         result = json.loads(path.read_text())
-        print(f"\n### {path.stem}\n")
-        if "steps" in result:
-            print("| Rate | Offered | Answered | Refused | Failed | p50 | p95 | Gateway under 25 ms |")
-            print("| --- | --- | --- | --- | --- | --- | --- | --- |")
-            for step in result["steps"]:
-                times = step["answer_seconds"]
-                print(
-                    f"| {step['rate_per_second']:g}/s | {step['offered']} | {step['answered']} "
-                    f"| {step['refused']} | {step['failed']} | {seconds(times['p50'])} "
-                    f"| {seconds(times['p95'])} | {percent(step['gateway']['within_25_ms'])} |"
-                )
+        faults += result.get("faults", [])
+        if "steps" not in result:
             continue
-        print("| Fault | Answered, of accepted | Refused | Failed | p95 answer | p95 refusal | Recovery |")
-        print("| --- | --- | --- | --- | --- | --- | --- |")
-        for fault in result["faults"]:
-            during = fault["during"]
-            recovery = "-"
-            if "recovery_seconds" in fault:
-                value = fault["recovery_seconds"]
-                recovery = "not seen" if value is None else f"{value:.1f} s"
+        print(f"\n### {path.stem}\n")
+        print("| Rate | Offered | Answered | Refused | Failed | p50 | p95 | Gateway under 25 ms |")
+        print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        for step in result["steps"]:
+            times = step["answer_seconds"]
             print(
-                f"| {fault['fault']} | {percent(during['answered_share_of_accepted'])} "
-                f"| {during['refused']} | {during['failed']} "
-                f"| {seconds(during['answer_seconds']['p95'])} "
-                f"| {seconds(during['refusal_seconds_p95'])} | {recovery} |"
+                f"| {step['rate_per_second']:g}/s | {step['offered']} | {step['answered']} "
+                f"| {step['refused']} | {step['failed']} | {seconds(times['p50'])} "
+                f"| {seconds(times['p95'])} | {percent(step['gateway']['within_25_ms'])} |"
             )
+    if not faults:
+        return
+    print("\nCounts are added up over all runs. Times are from the worst run.\n")
+    print("| Fault | Runs | Answered | Refused | Failed | p95 answer | p95 refusal | Recovery |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for name in dict.fromkeys(fault["fault"] for fault in faults):
+        runs = [fault for fault in faults if fault["fault"] == name]
+        during = [run["during"] for run in runs]
+        offered, answered, refused, failed = (
+            sum(phase[kind] for phase in during)
+            for kind in ("offered", "answered", "refused", "failed")
+        )
+        recoveries = [run["recovery_seconds"] for run in runs if "recovery_seconds" in run]
+        recovery = "not seen" if None in recoveries else seconds(worst(recoveries))
+        print(
+            f"| {name} | {len(runs)} | {answered} of {offered} | {refused} | {failed} "
+            f"| {seconds(worst([phase['answer_seconds']['p95'] for phase in during]))} "
+            f"| {seconds(worst([phase['refusal_seconds_p95'] for phase in during]))} "
+            f"| {recovery} |"
+        )
 
 
 def main() -> None:
@@ -441,11 +576,15 @@ def main() -> None:
     breaking.add_argument("--capacity", type=float, required=True, help="answers per second")
     breaking.add_argument("--usual-seconds", type=float, default=0.5, help="stand-in speed")
     breaking.add_argument("--only", nargs="+", default=[])
+    breaking.add_argument("--seed", type=int, default=7, help="decides when questions arrive")
     commands.add_parser("table").add_argument("results", type=Path, nargs="+")
+    commands.add_parser("check").add_argument("results", type=Path, nargs="+")
     args = parser.parse_args()
     if args.command == "table":
         table(args.results)
         return
+    if args.command == "check":
+        check(args.results)
 
     compose = ["docker", "compose", "-f", str(HERE / "compose.yml")]
     if args.mode == "stand-in":
@@ -455,7 +594,7 @@ def main() -> None:
         result = asyncio.run(ramp(args.rates, args.seconds))
     else:
         result = asyncio.run(
-            faults(compose, args.mode, args.only, args.capacity, args.usual_seconds)
+            faults(compose, args.mode, args.only, args.seed, args.capacity, args.usual_seconds)
         )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({"environment": described, **result}, indent=2) + "\n")

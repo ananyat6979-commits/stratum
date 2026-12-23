@@ -1,0 +1,43 @@
+{
+  "environment": {
+    "measured_at": "2026-12-23T11:24:04+00:00",
+    "stratum_commit": "e1ed4420d2fe",
+    "docmind_source": "https://github.com/ananyat6979-commits/DocMind.git#60818dc1e92bcf28871bf91a5401f18340c46cfc",
+    "docmind_test_mode": false,
+    "mode": "model",
+    "model": "qwen2.5:0.5b",
+    "worker_command": null,
+    "worker_environment": {
+      "LLAMA_ARG_THREADS": "2",
+      "MODEL": "qwen2.5:0.5b",
+      "OLLAMA_CONTEXT_LENGTH": "8192",
+      "OLLAMA_KEEP_ALIVE": "-1",
+      "OLLAMA_MODELS": "/models",
+      "OLLAMA_NUM_PARALLEL": "1"
+    },
+    "gateway_environment": {
+      "OTEL_EXPORTER_OTLP_ENDPOINT": "http://telemetry:4318",
+      "RUST_LOG": "warn,stratum_gateway=info",
+      "STRATUM_BIND_ADDRESS": "0.0.0.0",
+      "STRATUM_EVENT_LOG_MAX_EVENTS": "1000000",
+      "STRATUM_EVENT_LOG_PATH": "/data/events.redb",
+      "STRATUM_MAX_IN_FLIGHT": "1",
+      "STRATUM_MAX_WAITING": "2",
+      "STRATUM_NODE_ID": "gateway-0",
+      "STRATUM_STALL_SECONDS": "50",
+      "STRATUM_WORKER_0_URL": "http://worker-0:11434",
+      "STRATUM_WORKER_1_URL": "http://worker-1:11434"
+    },
+    "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "cpu_count": 4,
+    "memory_gb": 16.8,
+    "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "runner": "GitHub Actions hosted runner",
+    "note": "the load generator, every service and both workers share this one machine"
+  },
+  "capacity_per_second": 0.06,
+  "faults": [
+    {"fault": "worker_stopped", "seed": 7, "rate_per_second": 0.021, "phase_seconds": [60.0, 420.0, 120.0], "recovery_seconds": 0.0, "before": {"offered": 0, "answered": 0, "refused": 0, "failed": 0, "answered_share_of_accepted": null, "answer_seconds": {"p50": null, "p95": null, "p99": null}, "refusal_seconds_p95": null, "failure_seconds_p95": null, "statuses": {}, "drafts": {}}, "during": {"offered": 17, "answered": 12, "refused": 5, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 43.695, "p95": 101.596, "p99": 101.596}, "refusal_seconds_p95": 0.079, "failure_seconds_p95": null, "statuses": {"200": 12, "503": 5}, "drafts": {"held": 10, "quoted": 2}}, "after": {"offered": 3, "answered": 3, "refused": 0, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 24.053, "p95": 30.285, "p99": 30.285}, "refusal_seconds_p95": null, "failure_seconds_p95": null, "statuses": {"200": 3}, "drafts": {"held": 2, "quoted": 1}}, "gateway_during": {"within_25_ms": 1.0, "decisions_within_25_ms": 1.0, "worker_calls": {"worker-0 completed": 12, "worker-1 unreachable": 1}}, "gateway_whole_test": {"within_25_ms": 1.0, "decisions_within_25_ms": 1.0, "worker_calls": {"worker-0 completed": 13, "worker-1 completed": 2, "worker-1 unreachable": 1}}},
+    {"fault": "worker_frozen", "seed": 7, "rate_per_second": 0.021, "phase_seconds": [60.0, 420.0, 120.0], "recovery_seconds": 0.0, "before": {"offered": 1, "answered": 1, "refused": 0, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 19.62, "p95": 19.62, "p99": 19.62}, "refusal_seconds_p95": null, "failure_seconds_p95": null, "statuses": {"200": 1}, "drafts": {"held": 1}}, "during": {"offered": 16, "answered": 13, "refused": 3, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 40.8, "p95": 71.119, "p99": 71.119}, "refusal_seconds_p95": 0.154, "failure_seconds_p95": null, "statuses": {"200": 13, "503": 3}, "drafts": {"held": 11, "quoted": 2}}, "after": {"offered": 3, "answered": 3, "refused": 0, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 9.863, "p95": 27.184, "p99": 27.184}, "refusal_seconds_p95": null, "failure_seconds_p95": null, "statuses": {"200": 3}, "drafts": {"held": 2, "quoted": 1}}, "gateway_during": {"within_25_ms": 1.0, "decisions_within_25_ms": 1.0, "worker_calls": {"worker-0 completed": 13, "worker-1 lost": 1}}, "gateway_whole_test": {"within_25_ms": 1.0, "decisions_within_25_ms": 1.0, "worker_calls": {"worker-0 completed": 15, "worker-1 completed": 2, "worker-1 lost": 1}}}
+  ]
+}

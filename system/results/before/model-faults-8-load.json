@@ -1,0 +1,43 @@
+{
+  "environment": {
+    "measured_at": "2026-12-23T10:49:46+00:00",
+    "stratum_commit": "e1ed4420d2fe-dirty",
+    "docmind_source": "https://github.com/ananyat6979-commits/DocMind.git#4e5b526edaf29a7260cbfbdab5e0a310b55f6304",
+    "docmind_test_mode": false,
+    "mode": "model",
+    "model": "qwen2.5:0.5b",
+    "worker_command": null,
+    "worker_environment": {
+      "LLAMA_ARG_THREADS": "2",
+      "MODEL": "qwen2.5:0.5b",
+      "OLLAMA_CONTEXT_LENGTH": "8192",
+      "OLLAMA_KEEP_ALIVE": "-1",
+      "OLLAMA_MODELS": "/models",
+      "OLLAMA_NUM_PARALLEL": "1"
+    },
+    "gateway_environment": {
+      "OTEL_EXPORTER_OTLP_ENDPOINT": "http://telemetry:4318",
+      "RUST_LOG": "warn,stratum_gateway=info",
+      "STRATUM_BIND_ADDRESS": "0.0.0.0",
+      "STRATUM_EVENT_LOG_MAX_EVENTS": "1000000",
+      "STRATUM_EVENT_LOG_PATH": "/data/events.redb",
+      "STRATUM_MAX_IN_FLIGHT": "64",
+      "STRATUM_MAX_WAITING": "2",
+      "STRATUM_NODE_ID": "gateway-0",
+      "STRATUM_STALL_SECONDS": "50",
+      "STRATUM_WORKER_0_URL": "http://worker-0:11434",
+      "STRATUM_WORKER_1_URL": "http://worker-1:11434"
+    },
+    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "cpu_count": 4,
+    "memory_gb": 16.8,
+    "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "runner": "GitHub Actions hosted runner",
+    "note": "the load generator, every service and both workers share this one machine",
+    "corrected": "STRATUM_MAX_IN_FLIGHT was recorded as 1, from the current Compose file. The gateway ran with 64."
+  },
+  "capacity_per_second": 0.06,
+  "faults": [
+    {"fault": "overload", "seed": 8, "rate_per_second": 0.18, "during": {"offered": 22, "answered": 18, "refused": 0, "failed": 4, "answered_share_of_accepted": 0.8182, "answer_seconds": {"p50": 58.247, "p95": 109.527, "p99": 109.527}, "refusal_seconds_p95": null, "failure_seconds_p95": 120.558, "statuses": {"200": 18, "503": 4}, "drafts": {"held": 18}}, "gateway_during": {"within_25_ms": 0.8333, "decisions_within_25_ms": null, "worker_calls": {"worker-0 completed": 11, "worker-1 completed": 7, "worker-1 unreachable": 4}}, "after": {"offered": 6, "answered": 6, "refused": 0, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 24.688, "p95": 38.711, "p99": 38.711}, "refusal_seconds_p95": null, "failure_seconds_p95": null, "statuses": {"200": 6}, "drafts": {"held": 6}}}
+  ]
+}

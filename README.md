@@ -63,7 +63,7 @@ On Windows, or with a real Ollama worker, follow the [setup guide](docs/runbooks
 
 ## Running a real application through it
 
-[`system/`](system) starts [DocMind](https://github.com/ananyat6979-commits/DocMind), my document question answering app, with its model calls going through Stratum to two model servers. One command starts it with traces and a dashboard, and another adds load and breaks a part on purpose. The [failure report](docs/postmortems/2026-12-22-one-worker-down.md) has the measurements, what broke and what I changed.
+[`system/`](system) starts [DocMind](https://github.com/ananyat6979-commits/DocMind), my document question answering app, with its model calls going through Stratum to two model servers. One command starts it with traces and a dashboard, and another adds load and breaks a part on purpose. With one of two simulated model servers down, the first version answered 85% of the questions, and the current one answers all of them. The [failure report](docs/postmortems/2026-12-22-one-worker-down.md) has the measurements, what broke and what I changed.
 
 ## What is in the repository
 

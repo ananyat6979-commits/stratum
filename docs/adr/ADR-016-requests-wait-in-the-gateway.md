@@ -26,5 +26,6 @@ A worker runs a fixed number of requests at once. The gateway used to send it mo
 - Between two answers a worker is idle for one decision and one network call, a few milliseconds.
 - Every service class waits in the same line. The classes differ only in how many requests a second the gateway admits.
 - The time in line counts as waiting for a worker and not as time that the gateway adds. `stratum_requests_waiting` shows how long the line is.
+- A short line refuses requests that a longer one could still have answered after a short burst. In two minutes of overload with a language model, the version without a limit answered 62 of 78 questions and this one 43. The limit there is set so that one worker can answer everything that was accepted if the other is lost.
 - While the oldest request waits for the only worker that it has not tried, nobody passes it. The other worker can then be idle for up to one answer.
 - With cache-based scoring, a request goes to a free worker even if a busy one has more of its prompt cached.

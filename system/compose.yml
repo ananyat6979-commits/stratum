@@ -53,6 +53,8 @@ x-gateway: &gateway
     # Longer than any answer takes here, and short enough to still try the other worker.
     STRATUM_STALL_SECONDS: ${STALL_SECONDS:-60}
     STRATUM_EVENT_LOG_PATH: /data/events.redb
+    # About half a gigabyte. Without a limit the log grows until the disk is full.
+    STRATUM_EVENT_LOG_MAX_EVENTS: 1000000
     OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:4318
     RUST_LOG: ${GATEWAY_LOG:-warn,stratum_gateway=info}
   restart: unless-stopped

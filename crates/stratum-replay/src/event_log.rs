@@ -20,10 +20,11 @@
 //! Values: bincode::serialize(&ReplayEvent) as &[u8]
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bincode::{deserialize, serialize};
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, Table, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::logical_clock::{EventOrderingKey, LogicalClock};
@@ -135,6 +136,7 @@ impl From<Box<bincode::ErrorKind>> for EventLogError {
 pub struct AppendOnlyEventLog {
     db: Arc<Database>,
     last_written_ts: Arc<Mutex<Option<u64>>>,
+    max_events: AtomicU64,
     pub clock: LogicalClock,
 }
 
@@ -217,8 +219,19 @@ impl AppendOnlyEventLog {
         Ok(Self {
             db: Arc::new(db),
             last_written_ts: Arc::new(Mutex::new(last_ts)),
+            max_events: AtomicU64::new(u64::MAX),
             clock,
         })
+    }
+
+    /// Keep only the latest `count` events, now and after every append. The file
+    /// then stops growing. A kept event may depend on one that is gone.
+    pub fn keep_latest(&self, count: u64) -> Result<(), EventLogError> {
+        let write_txn = self.db.begin_write()?;
+        remove_oldest(&mut write_txn.open_table(EVENTS)?, count)?;
+        write_txn.commit()?;
+        self.max_events.store(count, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Append a single event to the log.
@@ -281,6 +294,7 @@ impl AppendOnlyEventLog {
         {
             let mut table = write_txn.open_table(EVENTS)?;
             table.insert((lamport_ts, event_id), value.as_slice())?;
+            remove_oldest(&mut table, self.max_events.load(Ordering::Relaxed))?;
         }
         write_txn.commit()?;
 
@@ -370,6 +384,17 @@ impl AppendOnlyEventLog {
     }
 }
 
+/// Removes the oldest events until at most `keep` are left.
+fn remove_oldest(
+    table: &mut Table<(u64, u128), &[u8]>,
+    keep: u64,
+) -> Result<(), redb::StorageError> {
+    while table.len()? > keep {
+        table.pop_first()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +415,28 @@ mod tests {
         assert_eq!(events[0].event_id, a.event_id);
         assert_eq!(events[1].event_id, b.event_id);
         assert_eq!(events[2].event_id, c.event_id);
+    }
+
+    #[test]
+    fn a_limited_log_keeps_the_latest_events_and_goes_on_after_a_restart() {
+        let path = temp_log_path();
+        let ids = |log: &AppendOnlyEventLog| -> Vec<u128> {
+            let events = log.load_all().unwrap();
+            events.iter().map(|event| event.event_id).collect()
+        };
+        {
+            let log = AppendOnlyEventLog::open(&path, "node-0").unwrap();
+            for id in 0..5 {
+                log.append(id, vec![], vec![]).unwrap();
+            }
+            log.keep_latest(3).unwrap();
+            assert_eq!(ids(&log), [2, 3, 4]);
+            log.append(5, vec![], vec![]).unwrap();
+            assert_eq!(ids(&log), [3, 4, 5]);
+        }
+        let log = AppendOnlyEventLog::open(&path, "node-0").unwrap();
+        assert_eq!(log.append(6, vec![], vec![]).unwrap().lamport_ts, 6);
+        assert_eq!(ids(&log), [3, 4, 5, 6]);
     }
 
     #[test]

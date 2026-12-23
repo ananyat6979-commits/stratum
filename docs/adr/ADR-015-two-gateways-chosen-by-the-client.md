@@ -13,6 +13,7 @@ Workers had a spare, but the gateway in front of them did not. When it stopped, 
 - **The client chooses.** DocMind has an ordered list of gateways and uses the first one that answers. It checks each one every second. When a gateway stops answering, the questions waiting on it are asked again at the next.
 - **One at a time.** A gateway counts only its own unfinished requests. With two active at once, neither would see the other's load, and together they could exceed a worker's limit.
 - **A gateway that cannot log stops itself.** It finishes the requests in progress and exits with an error, so that its supervisor starts it again with a reopened log. The client uses the other gateway in the meantime.
+- **The log can be limited.** With `STRATUM_EVENT_LOG_MAX_EVENTS` a gateway keeps only its latest events, at about 540 bytes each, so that its own log cannot fill the disk. A replay can then only start at the oldest event that is left.
 
 ## Alternatives
 

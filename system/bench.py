@@ -297,6 +297,18 @@ class Faults:
         newest = "grep -l '^PPid:.1$' /proc/[0-9]*/status | cut -d/ -f3 | sort -n | tail -n 1"
         return self.service("exec", "-T", service, "sh", "-c", f"kill -{signal} $({newest})")
 
+    async def restart_in_turn(self) -> None:
+        """Restart every gateway and worker, each once the one before is back in service."""
+        routes = len(await asyncio.to_thread(gauge, "stratum_worker_routable"))
+        services = await asyncio.to_thread(output, *self.compose, "config", "--services")
+        for service in sorted(services.split()):
+            if service.startswith(("gateway-", "worker-")):
+                await self.docker(*self.compose, "restart", service)
+                up = ("up", "--wait", "--no-deps", "--no-recreate")
+                await self.docker(*self.compose, *up, service)
+                while sum(await asyncio.to_thread(gauge, "stratum_worker_routable")) < routes:
+                    await asyncio.sleep(1)
+
     def all(self, usual_seconds: float) -> dict[str, tuple[Any, Any]]:
         if self.mode == "stand-in":
             slow = (self.speed(usual_seconds * 10), self.speed(usual_seconds))
@@ -306,9 +318,10 @@ class Faults:
             hung = (self.child("worker-1", "STOP"), self.child("worker-1", "CONT"))
 
         async def nothing() -> None:
-            """The API replaces a server process that died by itself."""
+            """The API replaces a server process that died by itself, and a restart is over."""
 
         return {
+            "rolling_restart": (self.restart_in_turn, nothing),
             "worker_stopped": (
                 self.service("kill", "worker-1"),
                 self.service("start", "worker-1"),

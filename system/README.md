@@ -57,6 +57,7 @@ uv run system/bench.py check  faults.json
 
 | Fault | What is done |
 | --- | --- |
+| `rolling_restart` | Both gateways and both workers are restarted one after the other, as in an update |
 | `worker_stopped` | One worker is killed, then started again |
 | `worker_frozen` | One worker is paused. It accepts connections and never replies |
 | `worker_slow` | One worker takes ten times as long |
@@ -68,7 +69,7 @@ uv run system/bench.py check  faults.json
 | `telemetry_away` | The service that collects traces and metrics is killed |
 | `overload` | Three times the questions the workers can answer |
 
-Pick some with `--only`, and change when questions arrive with `--seed`. All of them take about 17 minutes. Given several result files, `table` adds their runs up.
+Pick some with `--only`, and change when questions arrive with `--seed`. All of them take about 18 minutes. Given several result files, `table` adds their runs up.
 
 Questions arrive at random times whether or not earlier ones have finished, and each wait is counted from the planned arrival. A test that waited for a reply before asking again would slow down with the system and hide the worst delays.
 

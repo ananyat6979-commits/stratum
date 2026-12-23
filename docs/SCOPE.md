@@ -61,9 +61,8 @@ payloads as undecodable. Preserve the original reader alongside old logs.
 |---|---|---|
 | Configuration consensus | Idea | A replicated store for routing weights and experiment settings. Not the serving path. |
 | Backend scheduling | Blocked | Length-aware or NUMA-aware scheduling needs hooks inside the inference backend. Ollama exposes none. |
-| Fault injection | Idea | Worker kill and partition tests are possible against Ollama. Faults inside the backend are not. |
+| Faults inside a model server | Idea | [`system/`](../system/README.md) stops, freezes and slows whole processes. Ollama exposes no way to break a part of itself. |
 | Connecting the bandit | Undecided | `bandit.rs` holds a tested LinUCB learner that nothing calls. Routing weights are fixed at 0.25 each. |
-| Health route and graceful shutdown | Not started | Needed before unattended use. |
 
 Empty crates and packages for these ideas were removed on 2026-12-22.
 

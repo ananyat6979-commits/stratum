@@ -2,7 +2,7 @@ name: Security
 
 on:
   push:
-    branches: [main]
+    branches: [main, tmp-measure-pair]
   pull_request:
     branches: [main]
   schedule:

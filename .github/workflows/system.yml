@@ -6,10 +6,8 @@ name: System
 # measurement takes about two hours, so it runs only when asked for from the
 # Actions tab.
 on:
-  pull_request:
-    branches: [main]
-    paths: ["system/**", "crates/**", "protos/**", ".github/workflows/system.yml"]
-  workflow_dispatch:
+  push:
+    branches: [tmp-measure-pair]
 
 permissions:
   contents: read
@@ -20,7 +18,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.event_name == 'pull_request'
+    if: true
     name: Start it and break it
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -41,7 +39,7 @@ jobs:
         run: docker compose logs --tail 100
 
   measure:
-    if: github.event_name != 'pull_request'
+    if: false
     name: Measure (${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 180

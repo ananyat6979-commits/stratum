@@ -49,18 +49,18 @@ with `error: linker \`link.exe\` not found` while compiling
 
 `stratum-gateway`'s `build.rs` uses `protox` (pure-Rust proto parser), not
 a system `protoc` binary. **Do not** attempt to install `protoc` via
-winget — `winget install protocolbuffers.protoc` does not resolve to a
+winget: `winget install protocolbuffers.protoc` does not resolve to a
 valid package on this platform, and even if it did, it is unnecessary.
 
 **Do not** add `protobuf-src` as a build-dependency either. It was tried
-and abandoned (see ADR-001) — it compiles `protoc` from C++ source via
+and abandoned (see ADR-001): it compiles `protoc` from C++ source via
 CMake and abseil-cpp, which failed under this project's MSVC environment
 and is a multi-minute build even when it succeeds. `protox` requires
 nothing beyond what `cargo build` already pulls in.
 
 If you see a build script panic referencing `cmake`, `abseil-cpp`, or
 `cordz`/`hashtablez`/`flags` internals, something has regressed back to
-attempting a `protobuf-src`-style build — check `Cargo.toml`
+attempting a `protobuf-src`-style build, check `Cargo.toml`
 `[build-dependencies]` for `protobuf-src` and remove it; `protox` should
 be the only proto-related build dependency.
 
@@ -109,4 +109,4 @@ Expected output: silence (zero errors).
 
 ## Related ADRs
 
-- [ADR-001](../adr/ADR-001-protox-over-protobuf-src.md) — why protox, not protoc/protobuf-src
+- [ADR-001](../adr/ADR-001-protox-over-protobuf-src.md): why protox, not protoc/protobuf-src

@@ -41,7 +41,7 @@ system depends on.
 with zero dependency on serde's behavior, field whitespace, key ordering,
 or which fields `OpenAiCompatRequest` happens to model today. If a field
 is added to `OpenAiCompatRequest` in a future phase, replay keys for
-already-logged historical requests are unaffected — they were always
+already-logged historical requests are unaffected: they were always
 keyed on the original bytes, not on today's parsed-struct shape.
 **Cons**: Requires the request-handling code (`ingress.rs`, not yet
 written) to capture and pass through the raw body bytes alongside the

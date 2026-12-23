@@ -2,7 +2,7 @@
 //!
 //! Records N routing sessions using the RoundRobinRouter, then replays
 //! the event log and verifies that every routing decision is reproduced
-//! exactly — same worker selected, same score, same dependency chain.
+//! exactly: same worker selected, same score, same dependency chain.
 //!
 //! This covers round-robin only. Its state is one counter, so log order is
 //! enough to repeat it. Semantic decisions also depend on oracle signals and

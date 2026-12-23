@@ -65,8 +65,8 @@ impl LinUcbArm {
     /// Update arm parameters after observing a reward for a given context.
     ///
     /// # Arguments
-    /// * `context` — the 4-dimensional feature vector
-    /// * `reward` — observed reward (e.g., normalized inverse latency)
+    /// * `context`: the 4-dimensional feature vector
+    /// * `reward`: observed reward (e.g., normalized inverse latency)
     pub fn update(&mut self, context: &[f64; D], reward: f64) {
         // A += context * context^T
         for (i, row) in self.a.iter_mut().enumerate() {
@@ -90,13 +90,13 @@ impl LinUcbArm {
     /// and is larger in directions with high uncertainty (low data density).
     ///
     /// # Arguments
-    /// * `context` — the 4-dimensional feature vector
-    /// * `alpha` — exploration parameter. Higher = more exploration.
+    /// * `context`: the 4-dimensional feature vector
+    /// * `alpha`: exploration parameter. Higher = more exploration.
     ///   Theoretically: alpha = 1 + sqrt(ln(2/δ)/2) for δ-correct UCB.
     ///   In practice: tuned empirically. Start with alpha=1.0.
     pub fn ucb_score(&self, context: &[f64; D], alpha: f64) -> f64 {
         // Solve A * theta_hat = b via Gaussian elimination
-        // (A is 4x4, so this is O(d^3) = O(64) — negligible overhead)
+        // (A is 4x4, so this is O(d^3) = O(64), negligible overhead)
         let theta_hat = solve_linear_system(&self.a, &self.b);
 
         // Expected reward: theta_hat^T * context
@@ -128,7 +128,7 @@ impl Default for LinUcbArm {
 ///
 /// Uses a single arm (disjoint model) over the weight space.
 /// The "arm" here is not "which worker to route to" but "which weight
-/// vector to use" — the bandit learns the best weights, and the
+/// vector to use": the bandit learns the best weights, and the
 /// scoring function uses those weights to select the best worker.
 pub struct LinUcbBandit {
     arm: LinUcbArm,
@@ -157,8 +157,8 @@ impl LinUcbBandit {
     /// Observe a routing outcome and update the bandit.
     ///
     /// # Arguments
-    /// * `signals` — the oracle signals at decision time
-    /// * `reward` — the observed reward (higher is better).
+    /// * `signals`: the oracle signals at decision time
+    /// * `reward`: the observed reward (higher is better).
     ///   Typical choice: `reward = 1.0 - (latency_ms / max_latency_ms)`
     ///   for latency-optimizing routing.
     pub fn update(&mut self, signals: &RoutingSignals, reward: f64) {
@@ -220,7 +220,7 @@ fn dot(a: &[f64; D], b: &[f64; D]) -> f64 {
 ///
 /// Returns x = A^{-1} b.
 ///
-/// This is O(D^3) — for D=4, this is 64 operations, negligible on
+/// This is O(D^3): for D=4, this is 64 operations, negligible on
 /// the routing hot path.
 fn solve_linear_system(a: &[[f64; D]; D], b: &[f64; D]) -> [f64; D] {
     // Augmented matrix [A | b]
@@ -240,7 +240,7 @@ fn solve_linear_system(a: &[[f64; D]; D], b: &[f64; D]) -> [f64; D] {
 
         let pivot = aug[col][col];
         if pivot.abs() < 1e-12 {
-            continue; // Singular or near-singular — skip (regularization prevents this)
+            continue; // Singular or near-singular: skip (regularization prevents this)
         }
 
         for row in (col + 1)..D {

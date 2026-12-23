@@ -4,7 +4,7 @@
 //! External clients send OpenAI-style JSON. Internally, every service
 //! after the gateway communicates via the generated `InferenceRequest`
 //! proto (see `inference.proto`). This module is the single point where
-//! that translation happens — no other code should construct
+//! that translation happens: no other code should construct
 //! `InferenceRequest` by hand.
 
 use crate::signing::{compute_replay_key, hash_body};
@@ -15,7 +15,7 @@ use crate::sla::SlaClass as InternalSlaClass;
 include!(concat!(env!("OUT_DIR"), "/stratum.v1.rs"));
 
 /// Minimal OpenAI-compatible request shape. Only the fields STRATUM
-/// actually uses are modeled — we are not a full OpenAI API surface.
+/// actually uses are modeled. We are not a full OpenAI API surface.
 #[derive(Debug, serde::Deserialize)]
 pub struct OpenAiCompatRequest {
     pub model: String,
@@ -72,7 +72,7 @@ fn to_proto_sla_class(internal: InternalSlaClass) -> SlaClass {
 ///
 /// STRATUM's worker layer (Ollama/vLLM) takes a flat prompt string, not
 /// a structured message list. This concatenates all message contents
-/// with newlines. This is a placeholder strategy — proper chat templating
+/// with newlines. This is a placeholder strategy: proper chat templating
 /// (role-aware formatting per model) is deferred to the worker layer in
 /// a later phase; the gateway's job is request routing, not prompt
 /// engineering.
@@ -164,7 +164,7 @@ pub fn to_openai_completion(
 ///
 /// # Arguments
 /// * `raw_body` - The raw request body bytes, as received over HTTP.
-///   Used to compute `replay_key` — the body must be hashed before
+///   Used to compute `replay_key`: the body must be hashed before
 ///   any parsing, so the replay key reflects exactly what the client sent.
 /// * `parsed` - The deserialized OpenAI-compatible request.
 /// * `auth_header` - Raw `Authorization` header value, passed through
@@ -174,7 +174,7 @@ pub fn to_openai_completion(
 /// * `ingress_node_id` - This gateway instance's node identifier.
 ///
 /// # Determinism note
-/// `replay_key` is computed from `raw_body`, not from `parsed` — this
+/// `replay_key` is computed from `raw_body`, not from `parsed`: this
 /// guarantees the key reflects the exact bytes received, independent of
 /// how `serde` might reformat or reorder fields during deserialization.
 pub fn to_inference_request(

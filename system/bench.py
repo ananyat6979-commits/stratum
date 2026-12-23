@@ -286,8 +286,8 @@ class Faults:
 
     def cpus(self, count: float) -> Callable[[], Awaitable[None]]:
         async def change() -> None:
-            shown = subprocess.check_output([*self.compose, "ps", "-q", "worker-1"], text=True)
-            await self.docker("docker", "update", "--cpus", str(count), shown.strip())
+            worker = await asyncio.to_thread(output, *self.compose, "ps", "-q", "worker-1")
+            await self.docker("docker", "update", "--cpus", str(count), worker)
 
         return change
 
@@ -361,12 +361,13 @@ async def run_fault(
     start_metrics = scrape()
     during_metrics: dict[str, dict[str, float]] = {}
 
+    # On a thread of its own, because a frozen gateway would hold up every question.
     async def begin() -> None:
-        during_metrics["start"] = scrape()
+        during_metrics["start"] = await asyncio.to_thread(scrape)
         await cause()
 
     async def finish() -> None:
-        during_metrics["end"] = scrape()
+        during_metrics["end"] = await asyncio.to_thread(scrape)
         await end()
 
     events = (Event(before_s, "caused", begin), Event(before_s + during_s, "ended", finish))

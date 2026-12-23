@@ -297,17 +297,25 @@ class Faults:
         newest = "grep -l '^PPid:.1$' /proc/[0-9]*/status | cut -d/ -f3 | sort -n | tail -n 1"
         return self.service("exec", "-T", service, "sh", "-c", f"kill -{signal} $({newest})")
 
+    async def tell_gateways(self, action: str, worker: str) -> None:
+        for gateway in ("gateway-0", "gateway-1"):
+            command = ("stratum-gateway", action, worker)
+            await self.docker(*self.compose, "exec", "-T", gateway, *command)
+
     async def restart_in_turn(self) -> None:
         """Restart every gateway and worker, each once the one before is back in service."""
         routes = len(await asyncio.to_thread(gauge, "stratum_worker_routable"))
-        services = await asyncio.to_thread(output, *self.compose, "config", "--services")
-        for service in sorted(services.split()):
-            if service.startswith(("gateway-", "worker-")):
-                await self.docker(*self.compose, "restart", service)
-                up = ("up", "--wait", "--no-deps", "--no-recreate")
-                await self.docker(*self.compose, *up, service)
-                while sum(await asyncio.to_thread(gauge, "stratum_worker_routable")) < routes:
-                    await asyncio.sleep(1)
+        for service in ("gateway-0", "gateway-1", "worker-0", "worker-1"):
+            is_worker = service.startswith("worker")
+            if is_worker:
+                await self.tell_gateways("drain", service)
+            await self.docker(*self.compose, "restart", service)
+            up = ("up", "--wait", "--no-deps", "--no-recreate")
+            await self.docker(*self.compose, *up, service)
+            if is_worker:
+                await self.tell_gateways("resume", service)
+            while sum(await asyncio.to_thread(gauge, "stratum_worker_routable")) < routes:
+                await asyncio.sleep(1)
 
     def all(self, usual_seconds: float) -> dict[str, tuple[Any, Any]]:
         if self.mode == "stand-in":

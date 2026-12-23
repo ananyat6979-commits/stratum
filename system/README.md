@@ -57,7 +57,7 @@ uv run system/bench.py check  faults.json
 
 | Fault | What is done |
 | --- | --- |
-| `rolling_restart` | Both gateways and both workers are restarted one after the other, as in an update |
+| `rolling_restart` | Both gateways and both workers are [restarted one after the other](#update-it) |
 | `worker_stopped` | One worker is killed, then started again |
 | `worker_frozen` | One worker is paused. It accepts connections and never replies |
 | `worker_slow` | One worker takes ten times as long |
@@ -74,6 +74,21 @@ Pick some with `--only`, and change when questions arrive with `--seed`. All of 
 Questions arrive at random times whether or not earlier ones have finished, and each wait is counted from the planned arrival. A test that waited for a reply before asking again would slow down with the system and hide the worst delays.
 
 The same measurement runs on GitHub's machines from the [System workflow](../.github/workflows/system.yml), under "Run workflow".
+
+## Update it
+
+Restart one part at a time, and wait until it is healthy before the next one.
+
+- **A gateway** that is asked to stop finishes its answers and takes no new questions. DocMind uses the other one meanwhile.
+- **A worker** would cut its answers off, so first tell both gateways to send it nothing new. The command returns once the worker has finished what it had:
+
+  ```sh
+  docker compose -f system/compose.yml exec gateway-0 stratum-gateway drain worker-0
+  docker compose -f system/compose.yml exec gateway-1 stratum-gateway drain worker-0
+  ```
+
+  Restart the worker, and then run the same two commands with `resume` in place of `drain`.
+- **DocMind's API and the database** have no second copy, so updating them interrupts the service.
 
 ## Settings
 

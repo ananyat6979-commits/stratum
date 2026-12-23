@@ -5,7 +5,11 @@
 //! runs, and a termination signal lets requests in progress finish. If the event
 //! log can no longer be written, the process stops by itself in the same way, so
 //! that whatever supervises it starts it again and reopens the log.
+//!
 //! `stratum-gateway healthcheck` asks a gateway on this machine whether it is up.
+//! `stratum-gateway drain worker-0` makes it send no new requests to that worker,
+//! and returns once the worker has finished the others and can be restarted.
+//! `stratum-gateway resume worker-0` ends that.
 //!
 //! # Configuration via environment variables
 //!
@@ -100,24 +104,35 @@ fn env_count(key: &str) -> Option<usize> {
     }
 }
 
-/// Exit status for a container health check, whose image has no shell or curl.
-async fn healthcheck(port: &str) -> std::process::ExitCode {
-    let reply = reqwest::Client::new()
-        .get(format!("http://127.0.0.1:{port}/health"))
-        .timeout(std::time::Duration::from_secs(3))
-        .send()
-        .await;
-    match reply {
-        Ok(reply) if reply.status().is_success() => std::process::ExitCode::SUCCESS,
-        _ => std::process::ExitCode::FAILURE,
+/// Ask the gateway on this machine something. For containers, whose image has no
+/// shell or curl.
+async fn ask(request: reqwest::RequestBuilder) -> std::process::ExitCode {
+    match request.send().await.and_then(|r| r.error_for_status()) {
+        Ok(_) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let port = env_or("STRATUM_GATEWAY_PORT", "8080");
-    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        return healthcheck(&port).await;
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let own = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::builder().no_proxy().build();
+    let client = client.expect("an HTTP client");
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["healthcheck"] => {
+            let limit = std::time::Duration::from_secs(3);
+            return ask(client.get(format!("{own}/health")).timeout(limit)).await;
+        }
+        [action @ ("drain" | "resume"), worker] => {
+            return ask(client.post(format!("{own}/workers/{worker}/{action}"))).await;
+        }
+        _ => panic!("expected no arguments, healthcheck, drain WORKER or resume WORKER"),
     }
     let trace_exporter = init_telemetry();
 
@@ -196,6 +211,7 @@ async fn main() -> std::process::ExitCode {
             _ = stop_when_broken.wait_for(|broken| *broken) => {}
         }
     };
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(stop)
         .await

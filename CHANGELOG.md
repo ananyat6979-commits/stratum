@@ -32,6 +32,7 @@ Stratum has no tagged release yet. Entries are grouped by date.
 - `Retry-After` on every 429 and 503. When every worker is full, it is the usual length of a call.
 - `STRATUM_STALL_SECONDS`, the longest time a worker may hold unfinished requests without sending a part of an answer. After its return, a worker that stalled counts as slow until it completes one.
 - `STRATUM_MAX_WAITING`, a line in the gateway for requests that find every worker busy. The oldest goes first.
+- `stratum-gateway drain WORKER` lets a worker finish its requests before a restart, and `resume` puts it back in service.
 - `STRATUM_EVENT_LOG_MAX_EVENTS`, to keep only the latest events. Without it the event log grows until the disk is full.
 - Metrics for the time to choose a worker and log the choice, for the time to a first token, and for the length of the line.
 - A two-backend routing experiment with a pilot, a fixed sample size, and a Kaggle notebook for two T4 GPUs.

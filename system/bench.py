@@ -137,8 +137,8 @@ async def run_load(
             await event.action()
             finished[event.name] = time.monotonic() - start
 
-        *rows, _ = await asyncio.gather(
-            *(ask(client, rng.choice(QUESTIONS), at, start) for at in arrivals),
+        rows, _ = await asyncio.gather(
+            asyncio.gather(*(ask(client, rng.choice(QUESTIONS), at, start) for at in arrivals)),
             asyncio.gather(*(run_event(event) for event in events)),
         )
     return rows, finished
@@ -355,7 +355,7 @@ async def run_fault(
     phase_seconds: tuple[float, float, float],
     routes: int,
     seed: int,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[Row]]:
     before_s, during_s, _ = phase_seconds
     await settle(routes)
     start_metrics = scrape()
@@ -384,7 +384,7 @@ async def run_fault(
     # Measured from the moment the fault ended to the last bad reply after it.
     recovery = round(max(0.0, max(late, default=ended) - ended), 1)
     last_good = bool(phases["after"]) and phases["after"][-1].kind == "answered"
-    return {
+    report = {
         "fault": name,
         "seed": seed,
         "rate_per_second": rate,
@@ -394,11 +394,12 @@ async def run_fault(
         "gateway_during": gateway_report(during_metrics["start"], during_metrics["end"]),
         "gateway_whole_test": gateway_report(start_metrics, scrape()),
     }
+    return report, rows
 
 
 async def run_overload(
     rate: float, seconds: float, usual_load: tuple[float, float], routes: int, seed: int
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[Row]]:
     """Offer far more than the workers can do, then check normal service returns."""
     await settle(routes)
     before = scrape()
@@ -411,8 +412,8 @@ async def run_overload(
     }
     report["gateway_during"] = gateway_report(before, scrape())
     await settle(routes)
-    rows, _ = await run_load(*usual_load, seed)
-    return {**report, "after": summarize(rows)}
+    after, _ = await run_load(*usual_load, seed)
+    return {**report, "after": summarize(after)}, rows
 
 
 async def faults(
@@ -422,7 +423,7 @@ async def faults(
     seed: int,
     capacity: float,
     usual_seconds: float,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, list[Row]]]:
     # One worker alone must be able to carry the load, or losing the other
     # would fail for lack of capacity and show nothing about the software.
     rate = round(0.7 * capacity / 2, 3)
@@ -430,20 +431,22 @@ async def faults(
     # stuck questions finish afterwards and count as answered.
     phases = (10.0, 45.0, 20.0) if mode == "stand-in" else (60.0, 420.0, 120.0)
     found = Faults(compose, mode).all(usual_seconds)
-    results = []
+    results, questions = [], {}
     await run_load(rate, 5, seed=0)  # warm up, not measured
     routes = len(gauge("stratum_worker_routable"))
     for name in only or [*found, "overload"]:
         if name == "overload":
             overload_seconds = 30.0 if mode == "stand-in" else 120.0
-            result = await run_overload(
+            result, questions[name] = await run_overload(
                 round(3 * capacity, 3), overload_seconds, (rate, phases[1]), routes, seed
             )
         else:
-            result = await run_fault(name, *found[name], rate, phases, routes, seed)
+            result, questions[name] = await run_fault(
+                name, *found[name], rate, phases, routes, seed
+            )
         results.append(result)
         print(json.dumps(result), flush=True)
-    return {"capacity_per_second": capacity, "faults": results}
+    return {"capacity_per_second": capacity, "faults": results}, questions
 
 
 def output(*arguments: str) -> str:
@@ -457,6 +460,10 @@ def environment(compose: list[str], mode: str) -> dict[str, Any]:
         names = re.findall(r"model name\s*: (.+)", Path("/proc/cpuinfo").read_text())
         cpu = names[0] if names else cpu
     images = json.loads(output(*compose, "config", "--format", "json"))["services"]
+    # Another Compose file or shell may have started the gateway with other settings.
+    gateway = output(*compose, "ps", "-q", "gateway-0")
+    variables = json.loads(output("docker", "inspect", "-f", "{{json .Config.Env}}", gateway))
+    gateway_environment = dict(variable.split("=", 1) for variable in variables)
     return {
         "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "stratum_commit": output("git", "describe", "--always", "--dirty", "--abbrev=12"),
@@ -466,7 +473,9 @@ def environment(compose: list[str], mode: str) -> dict[str, Any]:
         "model": images["api"]["environment"]["DOCMIND_LLM_MODEL"] if mode == "model" else None,
         "worker_command": images["worker-0"].get("command"),
         "worker_environment": images["worker-0"].get("environment"),
-        "gateway_environment": images["gateway-0"]["environment"],
+        "gateway_environment": {
+            name: gateway_environment[name] for name in images["gateway-0"]["environment"]
+        },
         "cpu": cpu,
         "cpu_count": os.cpu_count(),
         "memory_gb": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9, 1)
@@ -582,6 +591,7 @@ def main() -> None:
     breaking.add_argument("--usual-seconds", type=float, default=0.5, help="stand-in speed")
     breaking.add_argument("--only", nargs="+", default=[])
     breaking.add_argument("--seed", type=int, default=7, help="decides when questions arrive")
+    breaking.add_argument("--questions", type=Path, help="write down every single question here")
     commands.add_parser("table").add_argument("results", type=Path, nargs="+")
     commands.add_parser("check").add_argument("results", type=Path, nargs="+")
     args = parser.parse_args()
@@ -598,9 +608,16 @@ def main() -> None:
     if args.command == "ramp":
         result = asyncio.run(ramp(args.rates, args.seconds))
     else:
-        result = asyncio.run(
+        result, questions = asyncio.run(
             faults(compose, args.mode, args.only, args.seed, args.capacity, args.usual_seconds)
         )
+        if args.questions:
+            # When each one was asked, how long it took, and how it ended.
+            rows = {
+                fault: [[round(row.at, 2), round(row.latency, 2), row.kind] for row in asked]
+                for fault, asked in questions.items()
+            }
+            args.questions.write_text(json.dumps(rows) + "\n")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({"environment": described, **result}, indent=2) + "\n")
     print(f"wrote {args.out}")

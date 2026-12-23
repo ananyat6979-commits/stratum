@@ -237,7 +237,10 @@ or show that completed pairs represent all attempts.
 set both worker URLs to `http://127.0.0.1:11434`, as in the pilot. The checkpoint
 does not record worker URLs, so this is very likely rather than proven. With one
 backend, choosing worker-0 or worker-1 reaches the same process and the same
-cache, so routing could not change latency. Read this result as uninformative
+cache, so routing could not change latency. Each pair also sent the same prompt
+to both strategies in turn, so the second request could reuse what the first had
+cached. The order alternated, so this favoured neither strategy, but it would
+hide a difference between them. Read this result as uninformative
 about cache-aware routing. A rerun needs two separate model servers, prompts with
 long shared beginnings, and worker URLs stored with the results.
 

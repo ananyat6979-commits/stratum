@@ -27,6 +27,9 @@ pub struct OpenAiCompatRequest {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub stop: Option<StopSequences>,
+    /// Refused when true, because the gateway only sends whole replies.
+    #[serde(default)]
+    pub stream: bool,
 }
 
 /// OpenAI allows one stop string or a list of them.
@@ -127,7 +130,7 @@ pub fn seconds_per_token(worker_body: &serde_json::Value) -> Option<f64> {
 
 /// Builds the OpenAI response fields from a completed Ollama generation.
 pub fn to_openai_completion(
-    replay_key: &str,
+    request: &InferenceRequest,
     model: &str,
     worker_body: &serde_json::Value,
 ) -> serde_json::Value {
@@ -143,8 +146,9 @@ pub fn to_openai_completion(
         _ => serde_json::Value::Null,
     };
     serde_json::json!({
-        "id": replay_key,
+        "id": request.replay_key,
         "object": "chat.completion",
+        "created": request.ingress_timestamp_ns / 1_000_000_000,
         "model": model,
         "choices": [{
             "index": 0,
@@ -209,6 +213,7 @@ mod tests {
             max_tokens: 256,
             temperature: None,
             stop: None,
+            stream: false,
         }
     }
 
@@ -252,12 +257,18 @@ mod tests {
         let counted = serde_json::json!({
             "response": "hi", "done_reason": "length", "prompt_eval_count": 3, "eval_count": 2,
         });
-        let reply = to_openai_completion("key", "m", &counted);
+        let request = InferenceRequest {
+            ingress_timestamp_ns: 1_766_400_000_900_000_000,
+            ..Default::default()
+        };
+        let reply = to_openai_completion(&request, "m", &counted);
+        assert_eq!(reply["created"], 1_766_400_000);
         assert_eq!(reply["choices"][0]["message"]["content"], "hi");
         assert_eq!(reply["choices"][0]["finish_reason"], "length");
         assert_eq!(reply["usage"]["total_tokens"], 5);
 
-        let uncounted = to_openai_completion("key", "m", &serde_json::json!({ "response": "hi" }));
+        let uncounted =
+            to_openai_completion(&request, "m", &serde_json::json!({ "response": "hi" }));
         assert!(uncounted["usage"].is_null());
 
         let timed = serde_json::json!({ "eval_count": 4, "eval_duration": 100_000_000 });
@@ -289,6 +300,7 @@ mod tests {
             max_tokens: 256,
             temperature: None,
             stop: None,
+            stream: false,
         };
         let result = to_inference_request(b"raw body", &req, None, 1000, "node-0");
         assert_eq!(result.prompt, "be helpful\nhello");

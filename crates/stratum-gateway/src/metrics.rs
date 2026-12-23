@@ -6,7 +6,8 @@
 use std::time::{Duration, Instant};
 
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder,
+    Encoder, Histogram, HistogramOpts, HistogramTimer, HistogramVec, IntCounterVec, IntGaugeVec,
+    Opts, Registry, TextEncoder,
 };
 use stratum_router::worker_registry::{WorkerHealth, WorkerRegistry};
 
@@ -24,6 +25,7 @@ pub struct Metrics {
     requests: IntCounterVec,
     duration: HistogramVec,
     overhead: HistogramVec,
+    decision: Histogram,
     dispatches: IntCounterVec,
     dispatch_duration: HistogramVec,
     in_flight: IntGaugeVec,
@@ -56,7 +58,19 @@ impl Default for Metrics {
                 .expect("unique metric");
             metric
         };
+        let decision = Histogram::with_opts(
+            HistogramOpts::new(
+                "stratum_decision_seconds",
+                "Time to choose a worker and commit the choice to the event log.",
+            )
+            .buckets(OVERHEAD_BUCKETS.to_vec()),
+        )
+        .expect("valid metric");
+        registry
+            .register(Box::new(decision.clone()))
+            .expect("unique metric");
         Self {
+            decision,
             requests: counter(
                 "stratum_requests_total",
                 "Requests by HTTP status, or `cancelled` if the client left first.",
@@ -99,6 +113,11 @@ impl Default for Metrics {
 }
 
 impl Metrics {
+    /// Times one worker choice until the returned timer is dropped.
+    pub fn time_decision(&self) -> HistogramTimer {
+        self.decision.start_timer()
+    }
+
     /// Render every metric in the Prometheus text format.
     pub fn render(&self, workers: Option<&WorkerRegistry>) -> String {
         for worker in workers.map(WorkerRegistry::all_workers).unwrap_or_default() {

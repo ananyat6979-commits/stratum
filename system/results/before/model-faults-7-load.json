@@ -1,7 +1,7 @@
 {
   "environment": {
-    "measured_at": "2026-12-23T11:09:51+00:00",
-    "stratum_commit": "e1ed4420d2fe-dirty",
+    "measured_at": "2026-12-23T13:13:55+00:00",
+    "stratum_commit": "49e9fc9271a4-dirty",
     "docmind_source": "https://github.com/ananyat6979-commits/DocMind.git#4e5b526edaf29a7260cbfbdab5e0a310b55f6304",
     "docmind_test_mode": false,
     "mode": "model",
@@ -28,16 +28,15 @@
       "STRATUM_WORKER_0_URL": "http://worker-0:11434",
       "STRATUM_WORKER_1_URL": "http://worker-1:11434"
     },
-    "cpu": "AMD EPYC 9V74 80-Core Processor",
+    "cpu": "Intel(R) Xeon(R) 6975P-C",
     "cpu_count": 4,
-    "memory_gb": 16.8,
-    "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "memory_gb": 16.5,
+    "platform": "Linux-7.0.0-1021-aws-x86_64-with-glibc2.43",
     "runner": "GitHub Actions hosted runner",
-    "note": "the load generator, every service and both workers share this one machine",
-    "corrected": "STRATUM_MAX_IN_FLIGHT was recorded as 1, from the current Compose file. The gateway ran with 64."
+    "note": "the load generator, every service and both workers share this one machine"
   },
   "capacity_per_second": 0.06,
   "faults": [
-    {"fault": "overload", "seed": 7, "rate_per_second": 0.18, "during": {"offered": 29, "answered": 20, "refused": 0, "failed": 9, "answered_share_of_accepted": 0.6897, "answer_seconds": {"p50": 74.962, "p95": 119.604, "p99": 120.061}, "refusal_seconds_p95": null, "failure_seconds_p95": 120.396, "statuses": {"200": 20, "503": 9}, "drafts": {"held": 18, "quoted": 2}}, "gateway_during": {"within_25_ms": 0.95, "decisions_within_25_ms": null, "worker_calls": {"worker-0 completed": 9, "worker-0 unreachable": 6, "worker-1 completed": 11, "worker-1 unreachable": 3}}, "after": {"offered": 17, "answered": 17, "refused": 0, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 23.25, "p95": 39.425, "p99": 39.425}, "refusal_seconds_p95": null, "failure_seconds_p95": null, "statuses": {"200": 17}, "drafts": {"held": 15, "quoted": 2}}}
+    {"fault": "overload", "seed": 7, "rate_per_second": 0.18, "during": {"offered": 29, "answered": 21, "refused": 0, "failed": 8, "answered_share_of_accepted": 0.7241, "answer_seconds": {"p50": 72.615, "p95": 108.789, "p99": 113.702}, "refusal_seconds_p95": null, "failure_seconds_p95": 120.24, "statuses": {"200": 21, "503": 8}, "drafts": {"held": 21}}, "gateway_during": {"within_25_ms": 1.0, "decisions_within_25_ms": null, "worker_calls": {"worker-0 completed": 8, "worker-0 unreachable": 7, "worker-1 completed": 13, "worker-1 unreachable": 1}}, "after": {"offered": 17, "answered": 17, "refused": 0, "failed": 0, "answered_share_of_accepted": 1.0, "answer_seconds": {"p50": 23.439, "p95": 48.815, "p99": 48.815}, "refusal_seconds_p95": null, "failure_seconds_p95": null, "statuses": {"200": 17}, "drafts": {"held": 17}}}
   ]
 }

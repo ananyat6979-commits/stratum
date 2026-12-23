@@ -69,7 +69,7 @@ uv run system/bench.py check  faults.json
 | `telemetry_away` | The service that collects traces and metrics is killed |
 | `overload` | Three times the questions the workers can answer |
 
-Pick some with `--only`, and change when questions arrive with `--seed`. All of them take about 18 minutes. Given several result files, `table` adds their runs up.
+Pick some with `--only`, and change when questions arrive with `--seed`. All of them take about 18 minutes. Given several result files, `table` adds their runs up. `--questions FILE` writes down every single question of a test.
 
 Questions arrive at random times whether or not earlier ones have finished, and each wait is counted from the planned arrival. A test that waited for a reply before asking again would slow down with the system and hide the worst delays.
 

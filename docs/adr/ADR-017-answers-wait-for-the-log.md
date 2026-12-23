@@ -5,7 +5,7 @@
 
 ## Context
 
-The gateway used to write its choice of a worker to disk before it sent the question on, and it wrote one choice at a time. On some of GitHub's machines 3% to 10% of the writes take longer than 25 ms, which is all the time that the gateway may add to a question. There it missed that target, although nothing worked on the question during the write.
+The gateway used to write its choice of a worker to disk before it sent the question on, and it wrote one choice at a time. On some of GitHub's machines 5% to 13% of the writes take longer than 25 ms, which is all the time that the gateway may add to a question. There it missed that target, although nothing worked on the question during the write.
 
 ## Decision
 

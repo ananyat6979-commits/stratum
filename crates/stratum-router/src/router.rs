@@ -15,8 +15,9 @@
 //! # Event Log Integration
 //! `route_and_log()` wraps `route()` and writes a `RoutingDecisionEvent`
 //! to the event log. This is the integration point between the router
-//! and the replay system. All production routing goes through
-//! `route_and_log()`, never through `route()` directly.
+//! and the replay system. The gateway uses `route_and_reserve()`, which does
+//! the same without waiting for the disk. Production routing never goes
+//! through `route()` directly.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -250,15 +251,7 @@ impl RouterStrategy for RoundRobinRouter {
     }
 }
 
-/// Route a request and write the decision to the event log.
-///
-/// This is the production entry point. The `replay_key` and
-/// `ingress_event_id` link this routing decision to the ingress event
-/// in the causal DAG.
-///
-/// The event payload is a bincode-serialized `RoutingDecisionPayload`.
-/// The event log layer treats it as opaque bytes, it does not interpret
-/// the payload schema.
+/// Route a request and write the decision to the event log on disk.
 pub fn route_and_log(
     strategy: &dyn RouterStrategy,
     replay_key: &str,
@@ -267,10 +260,34 @@ pub fn route_and_log(
     workers: &[WorkerSpec],
     log: &AppendOnlyEventLog,
 ) -> Result<(RoutingDecision, ReplayEvent), RouterError> {
+    let (decision, event) =
+        route_and_reserve(strategy, replay_key, prompt, ingress_event_id, workers, log)?;
+    log.write_until(event.lamport_ts)?;
+    Ok((decision, event))
+}
+
+/// Route a request and give the decision its place in the event log.
+/// [`AppendOnlyEventLog::write_until`] then puts it on disk.
+///
+/// This is the production entry point. The `replay_key` and
+/// `ingress_event_id` link this routing decision to the ingress event
+/// in the causal DAG.
+///
+/// The event payload is a bincode-serialized `RoutingDecisionPayload`.
+/// The event log layer treats it as opaque bytes, it does not interpret
+/// the payload schema.
+pub fn route_and_reserve(
+    strategy: &dyn RouterStrategy,
+    replay_key: &str,
+    prompt: &str,
+    ingress_event_id: u128,
+    workers: &[WorkerSpec],
+    log: &AppendOnlyEventLog,
+) -> Result<(RoutingDecision, ReplayEvent), RouterError> {
     let event_id = uuid::Uuid::new_v4().as_u128();
-    // Routing inside the append keeps the log in decision order under
-    // concurrency. Replay depends on that order.
-    log.append_with(event_id, vec![ingress_event_id], || {
+    // Routing while the log hands out the place keeps the log in decision order
+    // under concurrency. Replay depends on that order.
+    log.reserve_with(event_id, vec![ingress_event_id], || {
         let decision = strategy.route(replay_key, prompt, workers)?;
 
         // Serialize the routing decision as the event payload.

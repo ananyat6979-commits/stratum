@@ -24,4 +24,5 @@ The gateway used to write its choice of a worker to disk before it sent the ques
 
 - After a crash the log can lack the latest choices, for questions that were sent to a worker and never answered. It used to have them.
 - When the disk is slower than the worker, the answer waits for the rest of the write, and that time counts as added by the gateway. `stratum_decision_seconds` shows how long it takes until a choice is on disk.
-- A question counts as unfinished work of its worker until its choice is on disk, so a stuck disk cannot pile up more than the limit for each worker. If it stays stuck for longer than `STRATUM_STALL_SECONDS`, the workers are taken out of service although the disk is to blame.
+- A question counts as unfinished work of its worker until its choice is on disk, so a slow disk cannot pile up more than the limit for each worker.
+- A disk that hangs for good is not noticed, because the gateway's health check does not write anything. Questions then wait until the client gives up. After `STRATUM_STALL_SECONDS` the workers are taken out of service too, although the disk is to blame.

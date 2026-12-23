@@ -419,6 +419,8 @@ fn set_draining(state: &AppState, peer: SocketAddr, id: &str, draining: bool) ->
     if !peer.ip().to_canonical().is_loopback() {
         return StatusCode::FORBIDDEN;
     }
+    // A choice that is being made is counted first.
+    let _turn = state.dispatch_turn.lock().unwrap();
     match &state.worker_registry {
         Some(registry) if registry.set_draining(id, draining) => StatusCode::NO_CONTENT,
         _ => StatusCode::NOT_FOUND,
@@ -1676,6 +1678,50 @@ mod tests {
         let resumed = send(local, ask("/workers/worker-0/resume")).await;
         assert_eq!(resumed.unwrap().unwrap().status(), StatusCode::NO_CONTENT);
         assert_eq!(registry.routable_workers().len(), 2);
+    }
+
+    /// Takes the first worker, and a moment to do so.
+    struct SlowChoice(Arc<tokio::sync::Notify>);
+
+    impl RouterStrategy for SlowChoice {
+        fn route(
+            &self,
+            replay_key: &str,
+            prompt: &str,
+            workers: &[WorkerSpec],
+        ) -> Result<RoutingDecision, RouterError> {
+            self.0.notify_one();
+            std::thread::sleep(Duration::from_millis(100));
+            RoundRobinRouter::new().route(replay_key, prompt, workers)
+        }
+
+        fn strategy_name(&self) -> &'static str {
+            "slow-choice"
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_waits_for_a_choice_that_is_being_made() {
+        let choosing = Arc::new(tokio::sync::Notify::new());
+        let answered = Arc::new(tokio::sync::Semaphore::new(0));
+        let by_worker = Arc::clone(&answered);
+        let answer = move || {
+            by_worker.add_permits(1);
+            async { r#"{"response":"hello","done":true}"# }
+        };
+        let worker = start_worker(Router::new().route("/api/generate", post(answer))).await;
+        let mut state = two_worker_state(worker, healthy_worker().await);
+        state.router = Arc::new(SlowChoice(Arc::clone(&choosing)));
+        let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let app = build_router(state).layer(peer);
+
+        let question = tokio::spawn(app.clone().oneshot(json_request(HELLO, None)));
+        choosing.notified().await;
+        let drain = Request::post("/workers/worker-0/drain").body(Body::empty());
+        let drained = app.oneshot(drain.unwrap()).await.unwrap();
+        assert_eq!(drained.status(), StatusCode::NO_CONTENT);
+        assert_eq!(answered.available_permits(), 1);
+        assert_eq!(question.await.unwrap().unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

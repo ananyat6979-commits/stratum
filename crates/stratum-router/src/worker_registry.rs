@@ -95,6 +95,8 @@ pub struct WorkerEntry {
     /// Consecutive routing failures since last success.
     /// Used for implicit health degradation.
     pub consecutive_failures: u32,
+    /// Finishes its requests and gets no new ones, see [`WorkerRegistry::set_draining`].
+    draining: bool,
     silent_probes: u32,
     /// The latest answer, or the start of work after an idle time.
     last_progress: Instant,
@@ -145,6 +147,7 @@ impl WorkerEntry {
             registered_at: now,
             last_health_update: now,
             consecutive_failures: 0,
+            draining: false,
             silent_probes: 0,
             last_progress: now,
             after_stall: None,
@@ -155,6 +158,11 @@ impl WorkerEntry {
                 last_part: Mutex::new(now),
             }),
         }
+    }
+
+    /// Whether new requests may go to this worker.
+    pub fn is_routable(&self) -> bool {
+        self.health.is_routable() && !self.draining
     }
 
     fn set_health(&mut self, health: WorkerHealth) {
@@ -246,14 +254,26 @@ impl WorkerRegistry {
         workers.remove(worker_id);
     }
 
+    /// Stop sending new requests to a worker, or start again. Unfinished ones go on,
+    /// so once there are none, a restart cuts nothing off. False if it is unknown.
+    pub fn set_draining(&self, worker_id: &str, draining: bool) -> bool {
+        let mut workers = self.workers.write().unwrap();
+        let Some(entry) = workers.get_mut(worker_id) else {
+            return false;
+        };
+        entry.draining = draining;
+        self.changes.notify_waiters();
+        true
+    }
+
     /// Return all routable workers (Healthy or Degraded) as `WorkerSpec`s.
-    /// Unavailable workers are excluded. Worker ID order keeps tie-breaking
+    /// Unavailable and draining workers are excluded. Worker ID order keeps tie-breaking
     /// and cold-start rotation stable across restarts for the same membership.
     pub fn routable_workers(&self) -> Vec<WorkerSpec> {
         let workers = self.workers.read().unwrap();
         workers
             .values()
-            .filter(|e| e.health.is_routable())
+            .filter(|e| e.is_routable())
             .map(|e| e.spec.clone())
             .collect()
     }
@@ -762,6 +782,24 @@ mod tests {
         let routable = registry.routable_workers();
         assert_eq!(routable.len(), 1);
         assert_eq!(routable[0].worker_id, "worker-1");
+    }
+
+    #[test]
+    fn a_draining_worker_gets_nothing_new_and_keeps_what_it_has() {
+        let registry = WorkerRegistry::new();
+        registry.register(spec("worker-0"));
+        registry.register(spec("worker-1"));
+        let _unfinished = registry.track_dispatch("worker-0");
+        assert!(registry.set_draining("worker-0", true));
+        assert_eq!(registry.routable_workers(), [spec("worker-1")]);
+        assert_eq!(registry.in_flight("worker-0"), 1);
+        // A restart may take long enough for the probes to notice.
+        registry.set_health("worker-0", WorkerHealth::Unavailable);
+        assert!(registry.set_draining("worker-0", false));
+        assert_eq!(registry.routable_workers(), [spec("worker-1")]);
+        registry.set_health("worker-0", WorkerHealth::Degraded);
+        assert_eq!(registry.routable_workers().len(), 2);
+        assert!(!registry.set_draining("unknown", true));
     }
 
     #[test]

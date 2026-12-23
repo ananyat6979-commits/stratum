@@ -20,11 +20,12 @@
 //! `serde_json::from_slice`.
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -407,7 +408,52 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/health", get(|| async { "ok" }))
         .route("/metrics", get(render_metrics))
+        .route("/workers/:id/drain", post(drain_worker))
+        .route("/workers/:id/resume", post(resume_worker))
         .with_state(state)
+}
+
+/// Stop or resume sending new requests to a worker. Only this machine may ask for
+/// that, because the gateway checks no tokens.
+fn set_draining(state: &AppState, peer: SocketAddr, id: &str, draining: bool) -> StatusCode {
+    if !peer.ip().to_canonical().is_loopback() {
+        return StatusCode::FORBIDDEN;
+    }
+    match &state.worker_registry {
+        Some(registry) if registry.set_draining(id, draining) => StatusCode::NO_CONTENT,
+        _ => StatusCode::NOT_FOUND,
+    }
+}
+
+/// POST /workers/{id}/drain
+///
+/// Replies once the worker has no unfinished request of this gateway, so that it
+/// can be restarted without cutting off an answer.
+async fn drain_worker(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    let status = set_draining(&state, peer, &id, true);
+    if let (StatusCode::NO_CONTENT, Some(registry)) = (status, &state.worker_registry) {
+        loop {
+            let change = registry.next_change();
+            if registry.in_flight(&id) == 0 {
+                break;
+            }
+            change.await;
+        }
+    }
+    status
+}
+
+/// POST /workers/{id}/resume
+async fn resume_worker(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    set_draining(&state, peer, &id, false)
 }
 
 /// Returns the current wall-clock time in nanoseconds since the Unix epoch.
@@ -1045,6 +1091,7 @@ async fn render_metrics(State(state): State<AppState>) -> impl IntoResponse {
 mod tests {
     use super::*;
     use axum::body::Body;
+    use axum::extract::connect_info::MockConnectInfo;
     use axum::http::Request;
     use redb::{backends::InMemoryBackend, Database, StorageBackend};
     use tower::ServiceExt; // for `oneshot`
@@ -1580,6 +1627,56 @@ mod tests {
     }
 
     const HELLO: &str = r#"{"model":"fixture","messages":[{"role":"user","content":"hi"}]}"#;
+
+    #[tokio::test]
+    async fn a_drained_worker_finishes_its_answer_and_gets_no_new_request() {
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let (asked_worker, may_finish) = (Arc::clone(&asked), Arc::clone(&finish));
+        let answer = move || {
+            asked_worker.notify_one();
+            let may_finish = Arc::clone(&may_finish);
+            async move {
+                may_finish.notified().await;
+                r#"{"response":"hello","done":true}"#
+            }
+        };
+        let slow = start_worker(Router::new().route("/api/generate", post(answer))).await;
+        let state = two_worker_state(slow, healthy_worker().await);
+        let send = |peer: [u8; 4], request: Request<Body>| {
+            let peer = SocketAddr::from((peer, 1));
+            tokio::spawn(
+                build_router(state.clone())
+                    .layer(MockConnectInfo(peer))
+                    .oneshot(request),
+            )
+        };
+        let ask = |path: &str| Request::post(path).body(Body::empty()).unwrap();
+        let local = [127, 0, 0, 1];
+
+        let first = send(local, json_request(HELLO, None));
+        asked.notified().await;
+        let elsewhere = send([10, 0, 0, 2], ask("/workers/worker-0/drain")).await;
+        assert_eq!(elsewhere.unwrap().unwrap().status(), StatusCode::FORBIDDEN);
+        let unknown = send(local, ask("/workers/worker-9/drain")).await;
+        assert_eq!(unknown.unwrap().unwrap().status(), StatusCode::NOT_FOUND);
+        let drained = send(local, ask("/workers/worker-0/drain"));
+        for _ in 0..3 {
+            let other = send(local, json_request(HELLO, None)).await;
+            assert_eq!(other.unwrap().unwrap().status(), StatusCode::OK);
+        }
+        assert!(!drained.is_finished() && !first.is_finished());
+
+        finish.notify_one();
+        assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+        let drained = drained.await.unwrap().unwrap();
+        assert_eq!(drained.status(), StatusCode::NO_CONTENT);
+        let registry = state.worker_registry.as_ref().unwrap();
+        assert_eq!(registry.routable_workers().len(), 1);
+        let resumed = send(local, ask("/workers/worker-0/resume")).await;
+        assert_eq!(resumed.unwrap().unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(registry.routable_workers().len(), 2);
+    }
 
     #[tokio::test]
     async fn a_failed_call_is_answered_by_the_other_worker() {

@@ -9,7 +9,7 @@ use prometheus::{
     Encoder, Histogram, HistogramOpts, HistogramTimer, HistogramVec, IntCounterVec, IntGauge,
     IntGaugeVec, Opts, Registry, TextEncoder,
 };
-use stratum_router::worker_registry::{WorkerHealth, WorkerRegistry};
+use stratum_router::worker_registry::WorkerRegistry;
 
 /// Gateway time is measured in fractions of a millisecond.
 const OVERHEAD_BUCKETS: &[f64] = &[
@@ -152,7 +152,7 @@ impl Metrics {
             let id = worker.spec.worker_id.as_str();
             self.routable
                 .with_label_values(&[id])
-                .set((worker.health != WorkerHealth::Unavailable).into());
+                .set(worker.is_routable().into());
             self.in_flight
                 .with_label_values(&[id])
                 .set(worker.in_flight() as i64);

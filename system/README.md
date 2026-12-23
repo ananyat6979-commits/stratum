@@ -32,7 +32,7 @@ The first start builds DocMind and the gateway and downloads a 400 MB model, so 
 | http://127.0.0.1:3000/d/stratum-docmind | The dashboard. Each slow question links to its trace. |
 | http://127.0.0.1:8080/metrics | The gateway's raw metrics. |
 
-This repository's own design documents are loaded as the library, so ask about those. The model is Qwen2.5 0.5B, chosen because two copies fit on a laptop CPU. It is too small to judge answer quality.
+This repository's own design documents are loaded as the library, so ask about those. An answer takes 20 to 30 seconds on four cores. The model is Qwen2.5 0.5B, chosen because two copies fit on a laptop CPU. It is too small to judge answer quality.
 
 To test the software without waiting for a model, replace both workers with stand-ins that take half a second per answer:
 

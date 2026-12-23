@@ -44,7 +44,7 @@ API = "http://127.0.0.1:8000"
 GATEWAYS = ("http://127.0.0.1:8080", "http://127.0.0.1:8081")
 WORKER_1 = "http://127.0.0.1:9001"
 HEADERS = {"X-API-Key": "local-demo-key"}
-CLIENT_TIMEOUT_SECONDS = 150.0  # longer than any query deadline used here
+CLIENT_TIMEOUT_SECONDS = 200.0  # longer than any query deadline used here
 SETTLE_TIMEOUT_SECONDS = 180.0
 HUNG_SECONDS = 1e6  # a stand-in this slow accepts calls and never finishes one
 
@@ -395,7 +395,9 @@ async def run_fault(
     }
 
 
-async def run_overload(rate: float, seconds: float, routes: int, seed: int) -> dict[str, Any]:
+async def run_overload(
+    rate: float, seconds: float, usual_load: tuple[float, float], routes: int, seed: int
+) -> dict[str, Any]:
     """Offer far more than the workers can do, then check normal service returns."""
     await settle(routes)
     before = scrape()
@@ -408,7 +410,7 @@ async def run_overload(rate: float, seconds: float, routes: int, seed: int) -> d
     }
     report["gateway_during"] = gateway_report(before, scrape())
     await settle(routes)
-    rows, _ = await run_load(1, 10, seed)
+    rows, _ = await run_load(*usual_load, seed)
     return {**report, "after": summarize(rows)}
 
 
@@ -433,7 +435,9 @@ async def faults(
     for name in only or [*found, "overload"]:
         if name == "overload":
             overload_seconds = 30.0 if mode == "stand-in" else 120.0
-            result = await run_overload(round(3 * capacity, 3), overload_seconds, routes, seed)
+            result = await run_overload(
+                round(3 * capacity, 3), overload_seconds, (rate, phases[1]), routes, seed
+            )
         else:
             result = await run_fault(name, *found[name], rate, phases, routes, seed)
         results.append(result)

@@ -1,8 +1,8 @@
 """
 Checkpointed, resumable Phase 2 runner: a live mSPRT sequential test
 comparing SemanticRouter against RoundRobinRouter under real Ollama
-inference, interleaved (both arms queried concurrently per pair, not
-sequentially), stopping exactly when mSPRT's stopping rule fires
+inference, interleaved (each pair queries both arms, one after the
+other, before the next pair starts), stopping exactly when mSPRT's stopping rule fires
 rather than at a pre-committed fixed sample size.
 
 WHY THIS EXISTS, NOT compare_interleaved.py
@@ -33,8 +33,8 @@ WHAT COUNTS AS ONE OBSERVATION
 ===================================
 For prompt P (drawn from the deterministic stream), both arms
 (semantic on port 8081, round_robin on port 8080, per the established
-STRATUM_ROUTING_STRATEGY convention) are queried CONCURRENTLY with the
-SAME prompt via asyncio.gather, each wall-clock-timed independently
+STRATUM_ROUTING_STRATEGY convention) are queried ONE AFTER THE OTHER
+with the SAME prompt, in an order that alternates between pairs, each wall-clock-timed independently
 from just before the request to just after the response. If EITHER
 request fails or exceeds PER_REQUEST_TIMEOUT_SECONDS, the entire pair
 is discarded (not recorded as zero, not recorded as a failure value,

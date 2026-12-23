@@ -54,6 +54,10 @@
 //! none for this long. It must exceed the longest answer you expect, which only
 //! the operator knows.
 //!
+//! `STRATUM_EVENT_LOG_MAX_EVENTS` (unset by default): keep only this many events,
+//! dropping the oldest, so that the log cannot fill the disk. A replay can then
+//! only start at the oldest event that is left.
+//!
 //! `STRATUM_PREFIX_BLOCKS` (default 4096): 64-byte prompt blocks remembered per
 //! worker under the semantic strategy. Set it near what the backend can cache.
 //!
@@ -81,14 +85,12 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-/// Read a positive whole number, or use `default` when the variable is unset.
-fn env_count(key: &str, default: usize) -> usize {
-    match std::env::var(key) {
-        Ok(value) => match value.parse() {
-            Ok(count) if count > 0 => count,
-            _ => panic!("{key}={value} is not a positive whole number"),
-        },
-        Err(_) => default,
+/// Read a positive whole number, if the variable is set.
+fn env_count(key: &str) -> Option<usize> {
+    let value = std::env::var(key).ok()?;
+    match value.parse() {
+        Ok(count) if count > 0 => Some(count),
+        _ => panic!("{key}={value} is not a positive whole number"),
     }
 }
 
@@ -144,7 +146,7 @@ async fn main() -> std::process::ExitCode {
                 &event_log_path,
                 workers,
                 cache_oracle_url,
-                env_count("STRATUM_PREFIX_BLOCKS", DEFAULT_MAX_BLOCKS),
+                env_count("STRATUM_PREFIX_BLOCKS").unwrap_or(DEFAULT_MAX_BLOCKS),
             )
         }
         other => {
@@ -156,12 +158,15 @@ async fn main() -> std::process::ExitCode {
     };
 
     state.max_in_flight_per_worker =
-        env_count("STRATUM_MAX_IN_FLIGHT", DEFAULT_MAX_IN_FLIGHT_PER_WORKER);
-    if std::env::var_os("STRATUM_STALL_SECONDS").is_some() {
-        let limit = std::time::Duration::from_secs(env_count("STRATUM_STALL_SECONDS", 1) as u64);
+        env_count("STRATUM_MAX_IN_FLIGHT").unwrap_or(DEFAULT_MAX_IN_FLIGHT_PER_WORKER);
+    if let Some(seconds) = env_count("STRATUM_STALL_SECONDS") {
         if let Some(registry) = &state.worker_registry {
-            registry.set_stall_limit(limit);
+            registry.set_stall_limit(std::time::Duration::from_secs(seconds as u64));
         }
+    }
+    if let Some(count) = env_count("STRATUM_EVENT_LOG_MAX_EVENTS") {
+        let limited = state.event_log.keep_latest(count as u64);
+        limited.expect("remove the oldest events");
     }
 
     let mut broken = state.broken.subscribe();

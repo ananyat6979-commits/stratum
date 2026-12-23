@@ -1,0 +1,24 @@
+# Prometheus checks these every 15 seconds, and Grafana lists them under Alerting.
+# They notify nobody yet. A real deployment adds a receiver.
+groups:
+  - name: stratum-docmind
+    rules:
+      - alert: QuestionsNotAnswered
+        # Counts what went wrong instead of what went well. While everything fails
+        # there is no series of answers to compare with, and nothing would fire.
+        expr: >
+          sum(rate(docmind_request_duration_seconds_count{route=~"/query|unmatched", status=~"429|5.."}[5m]))
+          / sum(rate(docmind_request_duration_seconds_count{route=~"/query|unmatched"}[5m])) > 0.01
+        for: 1m
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of questions were refused or failed. The target is 1%."
+      - alert: WorkerAway
+        expr: min by (worker) (stratum_worker_routable) == 0
+        for: 1m
+        annotations:
+          summary: "{{ $labels.worker }} is out of service. The other workers carry its load."
+      - alert: GatewayAway
+        expr: up{job="stratum-gateway"} == 0
+        for: 1m
+        annotations:
+          summary: "{{ $labels.instance }} does not answer. DocMind uses the other gateway."

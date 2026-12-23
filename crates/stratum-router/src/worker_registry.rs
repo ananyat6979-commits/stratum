@@ -98,6 +98,8 @@ pub struct WorkerEntry {
     silent_probes: u32,
     /// The latest answer, or the start of work after an idle time.
     last_progress: Instant,
+    /// After a stall: how slow it counts as, and until when.
+    after_stall: Option<(f64, Instant)>,
     speed: Option<Speed>,
     /// Holds true while Unavailable, so waiting requests can leave at once.
     lost: watch::Sender<bool>,
@@ -145,6 +147,7 @@ impl WorkerEntry {
             consecutive_failures: 0,
             silent_probes: 0,
             last_progress: now,
+            after_stall: None,
             speed: None,
             lost: watch::Sender::new(false),
             work: Arc::new(Work {
@@ -313,9 +316,10 @@ impl WorkerRegistry {
             .collect()
     }
 
-    /// How many times slower than the fastest one each worker is. Two things show
-    /// that: the speed of its latest answer, and a time without any answer that is
-    /// longer than a call usually takes. A worker that shows neither counts as fast.
+    /// How many times slower than the fastest one each worker is. Three things show
+    /// that: the speed of its latest answer, a time without any answer that is
+    /// longer than a call usually takes, and a recent stall. A worker that shows none
+    /// of them counts as fast.
     fn slowness(&self, worker_ids: &[&str]) -> Vec<f64> {
         let usual_seconds = self.usual_call_time().map(|time| time.as_secs_f64());
         let workers = self.workers.read().unwrap();
@@ -342,8 +346,12 @@ impl WorkerRegistry {
                     }
                     _ => 1.0,
                 };
-                let slowness = Some(measured.max(overdue)).filter(|&s| s >= SLOW_FACTOR);
-                slowness.unwrap_or(1.0)
+                let after_stall = match entry.after_stall {
+                    Some((slowness, until)) if now < until => slowness,
+                    _ => 1.0,
+                };
+                let slowness = measured.max(overdue).max(after_stall);
+                Some(slowness).filter(|&s| s >= SLOW_FACTOR).unwrap_or(1.0)
             })
             .collect()
     }
@@ -387,11 +395,14 @@ impl WorkerRegistry {
         let _ = self.stall_limit.set(limit);
     }
 
-    /// Make a worker Unavailable if it is stalled. Returns true if it was.
+    /// Make a worker Unavailable if it is stalled. Returns true if it was. It may
+    /// answer a probe and still stall on a real prompt, so once it is back it counts
+    /// as slow, by the time that one more stall would cost a request.
     pub fn remove_stalled(&self, worker_id: &str) -> bool {
         let Some(limit) = self.stall_limit.get() else {
             return false;
         };
+        let usual = self.usual_call_time();
         let mut workers = self.workers.write().unwrap();
         let Some(entry) = workers.get_mut(worker_id) else {
             return false;
@@ -403,6 +414,10 @@ impl WorkerRegistry {
             entry.health.is_routable() && entry.in_flight() > 0 && last_sign.elapsed() >= *limit;
         if stalled {
             entry.set_health(WorkerHealth::Unavailable);
+            entry.after_stall = usual.map(|usual| {
+                let slowness = 1.0 + limit.as_secs_f64() / usual.as_secs_f64();
+                (slowness, Instant::now() + usual * SPEED_LASTS_CALLS)
+            });
         }
         stalled
     }
@@ -467,6 +482,7 @@ impl WorkerRegistry {
         let mut workers = self.workers.write().unwrap();
         if let Some(entry) = workers.get_mut(worker_id) {
             entry.record_success();
+            entry.after_stall = None;
             entry.speed = seconds_per_token.map(|seconds_per_token| Speed {
                 seconds_per_token,
                 trusted_until: entry.last_progress + call_time * SPEED_LASTS_CALLS,
@@ -640,6 +656,25 @@ mod tests {
         let returned = registry.next_change();
         assert!(registry.readmit(&spec("worker-0")));
         returned.await;
+    }
+
+    #[test]
+    fn a_worker_that_stalled_is_the_second_choice_until_it_answers() {
+        let registry = WorkerRegistry::new();
+        let ids = ["worker-0", "worker-1"];
+        ids.iter().for_each(|id| registry.register(spec(id)));
+        let limit = Duration::from_millis(100);
+        registry.set_stall_limit(limit);
+        registry.record_completion("worker-0", "m", limit / 2, None);
+        let call = registry.track_dispatch("worker-1");
+        std::thread::sleep(limit);
+        assert!(registry.remove_stalled("worker-1"));
+        drop(call);
+
+        assert!(registry.readmit(&spec("worker-1")));
+        assert_eq!(registry.expected_waits(&ids), [1.0, 3.0]);
+        registry.record_completion("worker-1", "m", limit / 2, None);
+        assert_eq!(registry.expected_waits(&ids), [1.0, 1.0]);
     }
 
     #[test]

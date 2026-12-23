@@ -1,0 +1,177 @@
+name: Azure
+
+# Creates the system in Azure, breaks it under load, asks a real model a few questions
+# and deletes everything again. It starts only by hand, from the Actions tab, after the
+# setup in system/azure/README.md. No password is stored: GitHub proves to Azure which
+# repository is asking, and gets rights for an hour at a time.
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to do. Whatever is left running costs money.
+        type: choice
+        options: [everything, all but the deletion, only the deletion]
+      location:
+        description: Azure region
+        default: centralindia
+      standby:
+        description: Where the standby of the database runs
+        type: choice
+        options: [ZoneRedundant, SameZone, none]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure
+
+jobs:
+  run:
+    name: Create it and break it
+    if: inputs.task != 'only the deletion'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    environment: azure
+    permissions: &permissions
+      contents: read
+      id-token: write
+    env: &settings
+      ARM_USE_OIDC: true
+      TF_IN_AUTOMATION: true
+      TF_INPUT: false
+      TF_CLI_ARGS: -no-color
+      TF_VAR_location: ${{ inputs.location }}
+      TF_VAR_database_standby: ${{ inputs.standby }}
+      TF_VAR_image_tag: ${{ github.sha }}
+      TF_VAR_stand_in: true
+      NEXT_IMAGE_TAG: ${{ github.sha }}-next
+    defaults: &defaults
+      run:
+        shell: bash
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+
+      - &terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - &read
+        name: Read what setup.sh printed
+        env:
+          AZURE: ${{ secrets.AZURE }}
+        run: |
+          jq -r '.subscription, .tenant, .client | "::add-mask::\(.)"' <<< "$AZURE"
+          jq -r '{
+            ARM_SUBSCRIPTION_ID: .subscription, ARM_TENANT_ID: .tenant, ARM_CLIENT_ID: .client,
+            GROUP: .group, TF_VAR_resource_group: .group, TF_VAR_name: .name
+          } | to_entries[] | "\(.key)=\(.value)"' <<< "$AZURE" >> "$GITHUB_ENV"
+
+      - &sign_in
+        name: Sign in to Azure
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ env.ARM_CLIENT_ID }}
+          tenant-id: ${{ env.ARM_TENANT_ID }}
+          subscription-id: ${{ env.ARM_SUBSCRIPTION_ID }}
+
+      - &init
+        name: Fetch Terraform's records
+        working-directory: system/azure
+        run: >
+          terraform init -backend-config=resource_group_name="$GROUP"
+          -backend-config=storage_account_name="$TF_VAR_name"
+          -backend-config=container_name=state -backend-config=key=stratum
+
+      - name: Build the images and store them
+        run: |
+          az acr login --name "$TF_VAR_name"
+          docker compose --file system/compose.yml build --quiet gateway-0 api
+          for target in model stand-in; do
+            docker build --quiet --tag "$target" --target "$target" --file system/azure/worker.Dockerfile system
+          done
+          for image in gateway=stratum-gateway:system docmind=docmind:system model=model stand-in=stand-in; do
+            for tag in "$TF_VAR_image_tag" "$NEXT_IMAGE_TAG"; do
+              docker tag "${image#*=}" "$TF_VAR_name.azurecr.io/${image%%=*}:$tag"
+              docker push --quiet "$TF_VAR_name.azurecr.io/${image%%=*}:$tag"
+            done
+          done
+
+      - name: Create everything
+        working-directory: system/azure
+        run: |
+          terraform apply -auto-approve
+          key=$(terraform output -raw api_key)
+          echo "::add-mask::$key"
+          {
+            echo "API_KEY=$key"
+            echo "API_URL=$(terraform output -raw api_url)"
+            echo "DATABASE=$(terraform output -raw database)"
+            echo "SETUP=$(terraform output -json setup | jq -c)"
+          } >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v3
+
+      - name: Load the library
+        run: DOCMIND_API_URL=$API_URL DOCMIND_KEY=$API_KEY python3 system/load_library.py docs
+
+      - name: Break it under load
+        run: >
+          uv run system/azure/faults.py --rates 2 4 6 8 10 12 --step-seconds 40
+          --out stand-in.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - *sign_in
+
+      - name: Use a real model
+        env:
+          TF_VAR_stand_in: false
+        run: |
+          terraform -chdir=system/azure apply -auto-approve
+          echo "SETUP=$(terraform -chdir=system/azure output -json setup | jq -c)" >> "$GITHUB_ENV"
+          curl --silent --show-error --fail-with-body --max-time 200 "$API_URL/query" --header "X-API-Key: $API_KEY" \
+            --json '{"question": "Why was redb chosen over LMDB for the event log?"}' | jq .
+
+      - name: Raise the load on the real model
+        run: >
+          uv run system/azure/faults.py --rates 0.04 0.08 0.12 --step-seconds 300 --only
+          --out model.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results
+          path: "*.json"
+
+      - name: Show logs
+        if: failure()
+        run: |
+          for app in worker-0 worker-1 gateway-0 gateway-1 api; do
+            for type in system console; do
+              echo "::group::$app, $type"
+              az containerapp logs show --name "$app" --resource-group "$GROUP" --type "$type" --tail 60 || true
+              echo "::endgroup::"
+            done
+          done
+
+  # A job of its own, so that it also runs when the one above fails, is cancelled or
+  # takes too long.
+  delete:
+    name: Delete everything
+    needs: run
+    if: always() && inputs.task != 'all but the deletion'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: azure
+    permissions: *permissions
+    env: *settings
+    defaults: *defaults
+    steps:
+      - *checkout
+      - *terraform
+      - *read
+      - *sign_in
+      - *init
+      - name: Delete everything
+        run: terraform -chdir=system/azure destroy -auto-approve

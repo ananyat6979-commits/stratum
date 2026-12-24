@@ -77,6 +77,13 @@ jobs:
           terraform -chdir=system/aws init
           -backend-config=bucket="$BUCKET" -backend-config=region="$REGION"
 
+      - name: Make sure that the account may run enough at once
+        run: |
+          allowed=$(aws service-quotas get-service-quota --service-code fargate --quota-code L-3032A538 \
+            --query Quota.Value --output text)
+          echo "$allowed CPUs allowed, 6 needed"
+          [ "${allowed%.*}" -ge 6 ]
+
       - name: Build the images and store them
         run: |
           registry=$(aws ecr describe-repositories --repository-names stratum \

@@ -136,6 +136,7 @@ FAULTS: dict[str, tuple[Action, Action, float]] = {
     "database_failover": (fail_over, nothing, 300.0),
     "zone_lost": (lose_a_zone, zone_returns, 300.0),
 }
+NEED_A_STANDBY = ("database_failover", "zone_lost")
 
 
 def trouble_seconds(rows: list[bench.Row]) -> float:
@@ -191,10 +192,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=7, help="decides when questions arrive")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    setup = json.loads(os.environ["SETUP"])
+    if not setup["database_standby"]:
+        args.only = [name for name in args.only if name not in NEED_A_STANDBY]
     result = asyncio.run(test(args.rates, args.step_seconds, args.only, args.seed))
     described = {
         "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "setup": json.loads(os.environ["SETUP"]),
+        "setup": setup,
         "note": "the questions come from a GitHub runner, over the internet",
     }
     args.out.write_text(json.dumps({"environment": described, **result}) + "\n")

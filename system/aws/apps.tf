@@ -152,7 +152,7 @@ resource "aws_ecs_task_definition" "api" {
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = local.setup.api_cpu
-  memory                   = 2048
+  memory                   = 4096 # it takes 2 GB while it loads documents
   execution_role_arn       = data.aws_iam_role.tasks.arn
   volume {
     name = "documents"
@@ -204,7 +204,7 @@ resource "aws_ecs_service" "api" {
   launch_type                       = "FARGATE"
   desired_count                     = 2
   deployment_maximum_percent        = 150 # one new copy at a time
-  health_check_grace_period_seconds = 120
+  health_check_grace_period_seconds = 300 # half a CPU needs a while to load the search models
   wait_for_steady_state             = true
   network_configuration {
     subnets         = values(aws_subnet.private)[*].id

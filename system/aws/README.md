@@ -43,7 +43,7 @@ You need an AWS account and this repository, or a fork of it.
 2. Its last line holds the names of what it made. Save that line as a repository secret called `AWS`. No password is in it: GitHub signs a proof of which repository is asking, and AWS gives it rights for four hours at most.
 3. Start the workflow under Actions, AWS, "Run workflow".
 
-Everything together costs about 0.40 US dollars an hour with the stand-ins and 0.55 with the real model, at AWS's list prices of December 2026 for Sydney. The last step deletes it. The images stay, at a few cents a month per gigabyte. To remove them too, with all that the script made, run the same line with `bash -s remove` at its end.
+Everything together costs about 0.40 US dollars an hour with the stand-ins and 0.56 with the real model, at AWS's list prices of December 2026 for Sydney. The last step deletes it. The images stay, at a few cents a month per gigabyte. To remove them too, with all that the script made, run the same line with `bash -s remove` at its end.
 
 ## Decisions
 

@@ -1,4 +1,4 @@
-name: Reader quality, both steps with numbered passages, temporary
+name: Reader quality, chosen version on the final questions, temporary
 on: {push: {branches: [tmp-ci-reader]}}
 permissions: {contents: read}
 jobs:
@@ -10,7 +10,7 @@ jobs:
       max-parallel: 20
       matrix:
         prompt: [line]
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -27,9 +27,9 @@ jobs:
       - name: Ask
         run: >
           uv run --no-project --python 3.11 --with numpy --with httpx --with regex --with python-dotenv --with lingua-language-detector==2.1.1
-          docmind/scripts/reader_quality.py ask questions.json numbered-${{ matrix.part }}.json
-          --url http://127.0.0.1:11434 --model qwen2.5:7b --name numbered
-          --prompt prompts/${{ matrix.prompt }}.txt --part ${{ matrix.part }}/20
+          docmind/scripts/reader_quality.py ask final.json new-${{ matrix.part }}.json
+          --url http://127.0.0.1:11434 --model qwen2.5:7b --name new
+          --prompt prompts/${{ matrix.prompt }}.txt --part ${{ matrix.part }}/40
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: "numbered-${{ matrix.part }}", path: "numbered-*.json"}
+        with: {name: "new-${{ matrix.part }}", path: "new-*.json"}

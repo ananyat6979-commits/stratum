@@ -7,8 +7,9 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
+      max-parallel: 16
       matrix:
-        prompt: [now]
+        prompt: [order-search, order, quote-search, closest, search, now]
         part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v4

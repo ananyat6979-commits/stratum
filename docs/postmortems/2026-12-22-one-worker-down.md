@@ -198,7 +198,7 @@ At 8 questions a second, half of what the workers can do, all 28,728 questions w
 
 ## What this does not show
 
-- **No lost machine.** Both gateways, both workers, DocMind's API and the database run on one computer. The API and the database have no second copy at all.
+- **No lost machine.** Both gateways, both workers, DocMind's API and the database run on one computer. The API and the database have no second copy at all. [On Kubernetes](../../system/kubernetes/README.md) they have, and whole machines are taken away.
 - **Little about networks.** Everything talks over one machine's loopback. I cut connections by hand on my development machine, but no test here drops or delays packets.
 - **Nothing about cache-aware routing.** The cache signal was off, and the gateway used its fallback.
 - **Nothing about answer quality.**
@@ -207,4 +207,4 @@ At 8 questions a second, half of what the workers can do, all 28,728 questions w
 
 - Move an answer that comes far too slowly to the other worker.
 - Find out why the larger model so often says that the documents do not contain the answer.
-- Run it on a cloud, with two copies of the API behind a load balancer and a database with a standby.
+- Run the [Kubernetes version](../../system/kubernetes/README.md) in a cloud, where the machines, the network and the drives are real.

@@ -1,0 +1,98 @@
+Measurements that the result files do not hold, taken from the logs of system/two_gpus.ipynb on Kaggle.
+The first session, on 2026-12-23, has one ramp and all faults. The second one, on 2026-12-24, has two ramps,
+and the third one, on the same day, all faults again, with every question new and the busier worker broken.
+A trial before them stopped at its first question. All times are UTC.
+
+MACHINE
+Two Tesla T4 with 15360 MiB each, driver 580.178.04. Intel Xeon at 2.00 GHz, 4 virtual cores, 33.7 GB of memory.
+Ollama 0.40.25 with qwen2.5:7b (4.4 GiB, Q4_K_M), all of it on the GPU. 6389 MiB used on each.
+
+THE TRIAL. What the first question met, with workers that counted as healthy once the model was loaded.
+18:31:28  worker 0 begins to load the model, and has it after 69.9 s
+18:32:44  worker 1 begins to load the model, and has it after 2.3 s
+18:33:49  the gateway sends the first question to worker 0, a prompt of 1855 tokens
+18:34:20  the gateway takes worker 0 out of service after 30 s of silence and asks worker 1
+18:34:43  worker 0 has read the first 1024 tokens
+18:34:50  the gateway takes worker 1 out of service after 30 s of silence and gives up
+Both GPUs were 0% to 1% busy all that time, and one processor core per waiting worker 100%.
+
+STARTS OF THE MODEL SERVERS. "Healthy" is the first answer to WARM_UP, a prompt of 1680 tokens.
+session  begins    server    model loaded after  healthy after
+      1  20:27:19  worker-0              69.4 s          148 s
+      1  20:29:47  worker-1               2.3 s           10 s
+      1  21:00:26  worker-0               2.3 s           10 s
+      1  21:00:45  worker-1               2.3 s            9 s
+      1  21:17:16  worker-1               2.3 s            9 s
+      1  21:57:15  worker-0               2.4 s           11 s
+      1  21:57:15  worker-1               2.5 s           11 s
+      1  22:30:01  worker-0               2.3 s           10 s
+      1  22:30:12  worker-1               2.3 s            8 s
+      1  22:46:45  worker-1               2.3 s            9 s
+      1  23:26:46  worker-0               2.6 s           11 s
+      1  23:26:46  worker-1               2.3 s           12 s
+      2  00:28:02  worker-0              66.3 s          142 s
+      2  00:30:24  worker-1               2.3 s            9 s
+      3  02:58:28  worker-0              65.8 s          142 s
+      3  03:00:50  worker-1               2.3 s           10 s
+      3  03:04:35  worker-0               2.3 s            8 s
+      3  03:04:49  worker-1               2.3 s           10 s
+      3  03:21:11  worker-0               2.1 s            8 s
+      3  04:02:07  worker-0               2.8 s           12 s
+      3  04:02:07  worker-1               2.8 s           12 s
+      3  04:35:35  worker-0               2.3 s            9 s
+      3  04:35:52  worker-1               2.7 s           10 s
+      3  04:52:21  worker-0               2.3 s            9 s
+      3  05:32:34  worker-0               2.8 s           11 s
+      3  05:32:34  worker-1               2.6 s           12 s
+
+THE LIMIT. What the model servers did in each step of the ramps, from 20 s to 180 s after its first question.
+"In full" is the share of answers whose passages were not in the server's memory. "Tokens" is the length of
+an answer on average, and "written" what both servers wrote together. GPU use is the mean of both.
+session  questions   rate  in full  tokens  written/s  GPU use
+      1  repeated    0.1      35%     101         11      15%
+      1  repeated    0.2      15%     109         28      40%
+      1  repeated    0.3       7%      93         26      42%
+      1  repeated    0.4       4%      95         42      50%
+      1  repeated    0.5       6%     118         57      75%
+      1  repeated    0.6       3%      89         49      76%
+      1  repeated    0.8      15%     105         91      90%
+      1  repeated      1       8%     100         96      89%
+      1  repeated   1.25      14%     108        114      92%
+      2  repeated    0.1      35%     120         13      28%
+      2  repeated    0.2      16%     140         33      61%
+      2  repeated    0.3       7%     136         39      51%
+      2  repeated    0.4       6%     137         57      76%
+      2  repeated    0.5       3%     140         65      85%
+      2  repeated    0.6       6%     114         64      75%
+      2  repeated    0.8      18%     133        103      95%
+      2  new         0.1     100%     134         14      24%
+      2  new         0.2     100%     138         33      62%
+      2  new         0.3     100%     111         30      62%
+      2  new         0.4     100%     136         57      85%
+      2  new         0.5     100%     148         66      91%
+      2  new         0.6     100%     104         55      82%
+      2  new         0.8     100%     133         82      94%
+
+ANSWERS OF EACH TEST
+session 1, ramp, repeated questions: 908 answers, 10% read in full, which is 1350 tokens in 1.3 s (medians).
+  50% had 20 tokens or fewer, the others 193 (median), written at 19 a second each. Mean length of all 102.
+session 1, faults, repeated questions: 3732 answers, 9% read in full, which is 1351 tokens in 1.3 s (medians).
+  49% had 20 tokens or fewer, the others 193 (median), written at 22 a second each. Mean length of all 106.
+session 2, ramp, repeated questions: 520 answers, 11% read in full, which is 1409 tokens in 1.3 s (medians).
+  38% had 20 tokens or fewer, the others 191 (median), written at 21 a second each. Mean length of all 131.
+session 2, ramp, new questions: 488 answers, 100% read in full, which is 1406 tokens in 1.4 s (medians).
+  35% had 20 tokens or fewer, the others 182 (median), written at 14 a second each. Mean length of all 129.
+session 3, faults, new questions: 2409 answers, 99% read in full, which is 1390 tokens in 1.3 s (medians).
+  39% had 20 tokens or fewer, the others 182 (median), written at 18 a second each. Mean length of all 123.
+
+LONGEST ANSWER in each fault test, in seconds, for questions that were open while the fault lasted.
+                  session 1       session 3
+fault             seed 7  seed 8  seed 7  seed 8
+worker_stopped      22.7    24.5    42.0    32.6
+worker_frozen       24.0    23.1    42.0    50.8
+worker_slow         71.8    71.2    67.6    87.9
+worker_hung         45.5    48.5    58.5    49.3
+gateway_stopped     27.4    24.3    21.6    24.9
+gateway_frozen      19.7    34.1    28.9    18.0
+rolling_restart     26.3    24.5    21.8    21.2
+overload            37.6    37.7    56.0    48.7

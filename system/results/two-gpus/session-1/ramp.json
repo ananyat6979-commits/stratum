@@ -1,0 +1,322 @@
+{
+  "environment": {
+    "measured_at": "2026-12-23T20:31:46+00:00",
+    "stratum_commit": "0543b7c4cf5b",
+    "docmind_source": "https://github.com/ananyat6979-commits/DocMind.git#60818dc1e92bcf28871bf91a5401f18340c46cfc",
+    "docmind_test_mode": false,
+    "mode": "model",
+    "model": "qwen2.5:7b",
+    "worker_command": null,
+    "worker_environment": {
+      "OLLAMA_MODELS": "/models",
+      "MODEL": "qwen2.5:7b",
+      "OLLAMA_CONTEXT_LENGTH": "8192",
+      "OLLAMA_NUM_PARALLEL": "4",
+      "OLLAMA_KEEP_ALIVE": "-1",
+      "LLAMA_ARG_THREADS": "2"
+    },
+    "gateway_environment": {
+      "STRATUM_BIND_ADDRESS": "127.0.0.1",
+      "STRATUM_WORKER_0_URL": "http://127.0.0.1:9000",
+      "STRATUM_WORKER_1_URL": "http://127.0.0.1:9001",
+      "STRATUM_MAX_IN_FLIGHT": "4",
+      "STRATUM_MAX_WAITING": "8",
+      "STRATUM_STALL_SECONDS": "30",
+      "STRATUM_EVENT_LOG_PATH": "/tmp/system/data/gateway-data/events.redb",
+      "STRATUM_EVENT_LOG_MAX_EVENTS": "1000000",
+      "RUST_LOG": "warn,stratum_gateway=info",
+      "STRATUM_NODE_ID": "gateway-0"
+    },
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 4,
+    "memory_gb": 33.7,
+    "platform": "Linux-6.18.67+-x86_64-with-glibc2.39",
+    "runner": null,
+    "note": "the load generator, every service and both workers share this one machine"
+  },
+  "seconds_per_step": 180.0,
+  "highest_rate_held": 1.0,
+  "limit_reached": true,
+  "steps": [
+    {
+      "rate_per_second": 0.1,
+      "offered": 18,
+      "answered": 18,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 3.98,
+        "p95": 9.466,
+        "p99": 9.466
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 18
+      },
+      "drafts": {
+        "found_nothing": 8,
+        "quoted": 10
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 11,
+          "worker-1 completed": 7
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.2,
+      "offered": 33,
+      "answered": 33,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 1.717,
+        "p95": 10.79,
+        "p99": 12.216
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 33
+      },
+      "drafts": {
+        "found_nothing": 17,
+        "held": 1,
+        "quoted": 15
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 21,
+          "worker-1 completed": 12
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.3,
+      "offered": 50,
+      "answered": 50,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 1.544,
+        "p95": 10.015,
+        "p99": 15.363
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 50
+      },
+      "drafts": {
+        "found_nothing": 26,
+        "quoted": 24
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 33,
+          "worker-1 completed": 17
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.4,
+      "offered": 77,
+      "answered": 77,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 1.835,
+        "p95": 9.813,
+        "p99": 13.742
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 77
+      },
+      "drafts": {
+        "found_nothing": 39,
+        "held": 7,
+        "quoted": 31
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 55,
+          "worker-1 completed": 22
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.5,
+      "offered": 83,
+      "answered": 83,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 5.141,
+        "p95": 17.754,
+        "p99": 22.635
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 83
+      },
+      "drafts": {
+        "found_nothing": 37,
+        "held": 3,
+        "quoted": 43
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 52,
+          "worker-1 completed": 31
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.6,
+      "offered": 103,
+      "answered": 103,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 1.154,
+        "p95": 14.157,
+        "p99": 16.491
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 103
+      },
+      "drafts": {
+        "found_nothing": 62,
+        "held": 4,
+        "quoted": 37
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 67,
+          "worker-1 completed": 36
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.8,
+      "offered": 166,
+      "answered": 165,
+      "refused": 1,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 9.147,
+        "p95": 23.017,
+        "p99": 27.52
+      },
+      "refusal_seconds_p95": 0.013,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 165,
+        "503": 1
+      },
+      "drafts": {
+        "found_nothing": 83,
+        "held": 1,
+        "quoted": 81
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 90,
+          "worker-1 completed": 75
+        }
+      }
+    },
+    {
+      "rate_per_second": 1.0,
+      "offered": 176,
+      "answered": 175,
+      "refused": 1,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 7.173,
+        "p95": 20.838,
+        "p99": 25.557
+      },
+      "refusal_seconds_p95": 0.011,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 175,
+        "503": 1
+      },
+      "drafts": {
+        "found_nothing": 92,
+        "held": 9,
+        "quoted": 74
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 109,
+          "worker-1 completed": 66
+        }
+      }
+    },
+    {
+      "rate_per_second": 1.25,
+      "offered": 237,
+      "answered": 204,
+      "refused": 33,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 12.333,
+        "p95": 26.547,
+        "p99": 29.977
+      },
+      "refusal_seconds_p95": 0.018,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 204,
+        "503": 33
+      },
+      "drafts": {
+        "found_nothing": 93,
+        "held": 13,
+        "quoted": 98
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 119,
+          "worker-1 completed": 85
+        }
+      }
+    }
+  ]
+}

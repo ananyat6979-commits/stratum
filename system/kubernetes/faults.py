@@ -4,7 +4,9 @@
 # ///
 """Break the system in Kubernetes on purpose while questions arrive.
 
-uv run system/kubernetes/faults.py --rates 4 8 12 16 20 --step-seconds 40 --out faults.json
+    uv run system/kubernetes/faults.py --rates 4 8 12 16 20 --step-seconds 40 --out faults.json
+
+It works on the machines that start.sh makes, which are containers, and on Google's.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import base64
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +29,7 @@ from cluster_test import Action, Fault, main, run  # noqa: E402
 VARIANT = HERE / os.environ.get("VARIANT", "stand-in")
 KUBECTL = ("kubectl", "--namespace", "stratum")
 MAIN_DATABASE = "cnpg.io/instanceRole=primary"
+GOOGLE = ("gcloud", "compute", "instances") if os.environ.get("CLOUD") == "google" else ()
 
 
 async def kubectl(*arguments: str) -> str:
@@ -89,10 +93,15 @@ class Machine:
 
     async def lose(self) -> None:
         await self.choose()
-        await run("docker", "kill", self.name)
+        if GOOGLE:  # makes another one by itself
+            zone = get("node", self.name)["metadata"]["labels"]["topology.kubernetes.io/zone"]
+            await run(*GOOGLE, "delete", self.name, "--zone", zone, "--quiet")
+        else:
+            await run("docker", "kill", self.name)
 
     async def give_back(self) -> None:
-        await run("docker", "start", self.name)
+        if not GOOGLE:
+            await run("docker", "start", self.name)
 
     async def empty(self) -> None:
         """What one does before an update of the machine itself."""
@@ -130,17 +139,23 @@ def setup() -> dict[str, Any]:
         for pod in get("pods")["items"]
         for status in pod["status"].get("containerStatuses", [])
     }
-    return {
+    found = {
         "kubernetes": nodes[0]["status"]["nodeInfo"]["kubeletVersion"],
         "images": sorted(images),
         "machines": [node["status"]["capacity"]["cpu"] + " CPUs" for node in nodes],
-        "note": "the machines are containers that share the CPUs of one computer",
     }
+    if not GOOGLE:
+        found["note"] = "the machines are containers that share the CPUs of one computer"
+    return found
 
 
 if __name__ == "__main__":
     key = base64.b64decode(get("secret", "docmind")["data"]["api-key"]).decode()
     bench.HEADERS = {"X-API-Key": key}
-    address = get("service", "api")["status"]["loadBalancer"]["ingress"][0]["ip"]
-    bench.API = f"http://{address}"
+    if GOOGLE:
+        bench.API = os.environ["API_URL"]
+        bench.TLS = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+    else:
+        address = get("service", "api")["status"]["loadBalancer"]["ingress"][0]["ip"]
+        bench.API = f"http://{address}"
     main(FAULTS, everything_runs, setup())

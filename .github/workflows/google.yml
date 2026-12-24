@@ -1,0 +1,180 @@
+name: Google Cloud
+
+# Creates three machines at Google with Kubernetes and the system on them, breaks it under
+# load, asks a real model a few questions and deletes everything again. It starts only by
+# hand, from the Actions tab, after the setup in system/kubernetes/google/setup.sh. No
+# password is stored: GitHub proves to Google which repository is asking.
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to do. Whatever is left running costs money.
+        type: choice
+        options: [everything, all but the deletion, only the deletion]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: google
+
+jobs:
+  run:
+    name: Create it and break it
+    if: inputs.task != 'only the deletion'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 230
+    environment: google
+    permissions: &permissions
+      contents: read
+      id-token: write
+    env: &settings
+      TF_IN_AUTOMATION: true
+      TF_INPUT: false
+      TF_CLI_ARGS: -no-color
+      CLOUD: google
+      FILES: system/kubernetes/google
+    defaults: &defaults
+      run:
+        shell: bash
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+
+      - &terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - &read
+        name: Read what setup.sh printed
+        env:
+          GOOGLE: ${{ secrets.GOOGLE }}
+        run: |
+          jq -r '.project, .provider, .bucket | "::add-mask::\(.)"' <<< "$GOOGLE"
+          jq -r '{TF_VAR_project: .project, TF_VAR_region: .region, PROVIDER: .provider, BUCKET: .bucket}
+            | to_entries[] | "\(.key)=\(.value)"' <<< "$GOOGLE" >> "$GITHUB_ENV"
+
+      - &sign_in
+        name: Sign in to Google
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          project_id: ${{ env.TF_VAR_project }}
+          workload_identity_provider: ${{ env.PROVIDER }}
+          service_account: stratum-github@${{ env.TF_VAR_project }}.iam.gserviceaccount.com
+
+      - &init
+        name: Fetch Terraform's records
+        run: terraform -chdir=$FILES init -backend-config=bucket="$BUCKET"
+
+      - &gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          install_components: gke-gcloud-auth-plugin
+
+      - name: Build the images and store them
+        run: |
+          registry=$TF_VAR_region-docker.pkg.dev/$TF_VAR_project/stratum
+          gcloud auth configure-docker --quiet "${registry%%/*}"
+          docker compose --file system/compose.yml build --quiet gateway-0 api
+          for target in model stand-in; do
+            docker build --quiet --tag "$target:system" --target "$target" --file system/worker.Dockerfile system
+          done
+          for image in docmind stratum-gateway model stand-in; do
+            for tag in "$GITHUB_SHA" "$GITHUB_SHA-next"; do
+              docker tag "$image:system" "$registry/$image:$tag"
+              docker push --quiet "$registry/$image:$tag"
+            done
+          done
+          for variant in stand-in base; do
+            mkdir "system/kubernetes/google-$variant"
+            jq -n --arg variant "../$variant" --arg registry "$registry" --arg tag "$GITHUB_SHA" '{
+              apiVersion: "kustomize.config.k8s.io/v1beta1", kind: "Kustomization", namespace: "stratum",
+              resources: [$variant], components: ["../google"],
+              images: ["docmind", "stratum-gateway", "model", "stand-in"
+                | {name: ., newName: "\($registry)/\(.)", newTag: $tag}]
+            }' > "system/kubernetes/google-$variant/kustomization.yaml"
+          done
+
+      - name: Create the machines
+        run: |
+          terraform -chdir=$FILES apply -auto-approve
+          gcloud container clusters get-credentials stratum --region "$TF_VAR_region"
+          address=$(terraform -chdir=$FILES output -raw address)
+          openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj "/CN=stratum" \
+            -addext "subjectAltName=IP:$address" -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/certificate.pem"
+          {
+            echo "API_URL=https://$address"
+            echo "SSL_CERT_FILE=$RUNNER_TEMP/certificate.pem"
+          } >> "$GITHUB_ENV"
+
+      - name: Start the system
+        run: |
+          kubectl apply --filename system/kubernetes/base/access.yaml --namespace stratum
+          kubectl --namespace stratum create secret tls certificate \
+            --key "$RUNNER_TEMP/key.pem" --cert "$RUNNER_TEMP/certificate.pem"
+          system/kubernetes/deploy.sh system/kubernetes/google-stand-in
+
+      - uses: astral-sh/setup-uv@v3
+
+      - name: Break it under load
+        env: {VARIANT: google-stand-in}
+        run: >
+          uv run system/kubernetes/faults.py --rates 2 4 6 8 10 12 --step-seconds 40
+          --out stand-in.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Raise the load on a real model
+        env: {VARIANT: google-base}
+        run: |
+          kubectl apply --kustomize system/kubernetes/google-base
+          kubectl --namespace stratum rollout status statefulset/worker --timeout 15m
+          uv run system/kubernetes/faults.py --rates 0.04 0.08 0.12 --step-seconds 300 --only \
+            --out model.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Show what Kubernetes says
+        if: always()
+        run: |
+          kubectl get nodes --output wide
+          kubectl --namespace stratum get pods,gateways --output wide
+          kubectl --namespace stratum get events --sort-by .lastTimestamp | tail -60
+          kubectl --namespace stratum logs --all-containers --prefix --max-log-requests 20 --tail 30 --selector app
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: results, path: "*.json"}
+
+  # A job of its own, so that it also runs when the one above fails, is cancelled or
+  # takes too long.
+  delete:
+    name: Delete everything
+    needs: run
+    if: always() && inputs.task != 'all but the deletion'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: google
+    permissions: *permissions
+    env: *settings
+    defaults: *defaults
+    steps:
+      - *checkout
+      - *terraform
+      - *read
+      - *sign_in
+      - *init
+      - *gcloud
+      - name: Delete what Kubernetes made, the drives and the load balancer
+        run: |
+          if gcloud container clusters get-credentials stratum --region "$TF_VAR_region"; then
+            kubectl delete namespace stratum --ignore-not-found --timeout 15m
+            kubectl wait persistentvolume --all --for=delete --timeout 15m
+          fi
+      - name: Delete the rest
+        if: always()
+        run: terraform -chdir=$FILES destroy -auto-approve
+      - name: Make sure that nothing is left that costs money
+        if: always()
+        run: |
+          left=$(for kind in "compute instances" "compute disks" "compute forwarding-rules" "compute addresses" \
+            "filestore instances" "container clusters"; do gcloud $kind list --format "value(name)"; done)
+          [ -z "$left" ] || { echo "Still there: $left"; exit 1; }

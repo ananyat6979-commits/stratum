@@ -28,6 +28,7 @@ import os
 import platform
 import random
 import re
+import ssl
 import subprocess
 import time
 from collections import Counter
@@ -45,6 +46,7 @@ GATEWAYS: tuple[str, ...] = ("http://127.0.0.1:8080", "http://127.0.0.1:8081")
 WORKER_0 = "http://127.0.0.1:9000"
 HEADERS = {"X-API-Key": "local-demo-key"}
 CLIENT_TIMEOUT_SECONDS = 200.0  # longer than any query deadline used here
+TLS: ssl.SSLContext | bool = True  # kubernetes/faults.py also trusts a certificate of its own
 SETTLE_TIMEOUT_SECONDS = 180.0
 HUNG_SECONDS = 1e6  # a stand-in this slow accepts calls and never finishes one
 
@@ -132,7 +134,7 @@ async def run_load(
     finished: dict[str, float] = {}
     limits = httpx.Limits(max_connections=None, max_keepalive_connections=100)
     async with httpx.AsyncClient(
-        headers=HEADERS, timeout=CLIENT_TIMEOUT_SECONDS, limits=limits, trust_env=False
+        headers=HEADERS, timeout=CLIENT_TIMEOUT_SECONDS, limits=limits, trust_env=False, verify=TLS
     ) as client:
         start = time.monotonic()
 

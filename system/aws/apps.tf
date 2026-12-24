@@ -230,10 +230,12 @@ resource "aws_ecs_service" "api" {
 # The load balancer
 
 resource "aws_lb" "this" {
-  name                       = "stratum"
-  subnets                    = values(aws_subnet.public)[*].id
-  security_groups            = [aws_security_group.this["load-balancer"].id]
-  idle_timeout               = 200 # longer than one question may take
+  name            = "stratum"
+  subnets         = values(aws_subnet.public)[*].id
+  security_groups = [aws_security_group.this["load-balancer"].id]
+  # Longer than one question may take, and shorter than DocMind keeps idle connections.
+  # Otherwise DocMind could close one just when a question is sent over it.
+  idle_timeout               = 200
   drop_invalid_header_fields = true
   depends_on                 = [aws_internet_gateway.this]
 }

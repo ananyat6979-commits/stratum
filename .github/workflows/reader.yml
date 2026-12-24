@@ -1,0 +1,34 @@
+name: Reader quality, temporary
+on: {push: {branches: [tmp-ci-reader]}}
+permissions: {contents: read}
+jobs:
+  ask:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        prompt: [now]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: ananyat6979-commits/DocMind, ref: feat/reader-quality, path: docmind}
+      - uses: astral-sh/setup-uv@v3
+      - name: Start the model
+        run: |
+          lscpu | grep "Model name"
+          docker run -d --name ollama -p 11434:11434 -e OLLAMA_CONTEXT_LENGTH=8192 -e OLLAMA_KEEP_ALIVE=-1 -e OLLAMA_NUM_PARALLEL=1 ollama/ollama:0.40.25
+          sleep 3
+          docker exec ollama ollama pull qwen2.5:7b > /dev/null 2>&1
+          docker exec ollama ollama list
+          time docker exec ollama ollama run qwen2.5:7b "Say yes."
+      - name: Ask
+        run: >
+          uv run --no-project --python 3.11 --with numpy --with httpx --with regex --with python-dotenv --with lingua-language-detector==2.1.1
+          docmind/scripts/reader_quality.py ask questions.json ${{ matrix.prompt }}-${{ matrix.part }}.json
+          --url http://127.0.0.1:11434 --model qwen2.5:7b --name ${{ matrix.prompt }}
+          --prompt prompts/${{ matrix.prompt }}.txt --part ${{ matrix.part }}/10
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "${{ matrix.prompt }}-${{ matrix.part }}", path: "${{ matrix.prompt }}-*.json"}

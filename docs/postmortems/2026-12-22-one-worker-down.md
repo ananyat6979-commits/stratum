@@ -177,7 +177,7 @@ None failed, and the rest were refused. At their limit the two GPUs together wri
 
 Two things make these numbers look better than they are.
 
-- **Many answers are short.** 38% say that the documents do not contain the answer, which takes less than two seconds when nothing else is going on. Often that is wrong: six of the 12 questions of the first session got this reply, and for four of them the passages in the prompt hold the answer. [DocMind's own tests](https://github.com/ananyat6979-commits/DocMind/blob/main/docs/EVALUATION.md) had shown this habit before. There a 7B model gave up on 29% of the questions that had an answer.
+- **Many answers are short.** 38% say that the documents do not contain the answer, which takes less than two seconds when nothing else is going on. Often that is wrong: six of the 12 questions of the first session got this reply, and for four of them the passages in the prompt hold the answer. The reason was in DocMind's instructions: the model had to decide whether there is an answer before it had looked for one. [A study of 600 questions](https://github.com/ananyat6979-commits/DocMind/blob/main/reports/releases/r16/README.md) shows what the new instructions change. The tests on this page ran with the old ones.
 - **It is one machine again.** Both GPUs, the gateways, the database and the load generator share it.
 
 ## One hour of steady load
@@ -206,5 +206,5 @@ At 8 questions a second, half of what the workers can do, all 28,728 questions w
 ## Next
 
 - Move an answer that comes far too slowly to the other worker.
-- Find out why the larger model so often says that the documents do not contain the answer.
+- Repeat these tests with DocMind's new reader. It asks the model twice for each answer, so I expect a lower limit, and a question can also be refused at the second request.
 - Run the [Kubernetes version](../../system/kubernetes/README.md) in a cloud, where the machines, the network and the drives are real.

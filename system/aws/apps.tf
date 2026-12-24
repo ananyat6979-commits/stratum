@@ -89,6 +89,11 @@ resource "aws_service_discovery_service" "part" {
       ttl  = 5
     }
   }
+  # The name leads only to copies that pass their health check. AWS ignores the number,
+  # but without one the provider leaves the whole setting out.
+  health_check_custom_config {
+    failure_threshold = 1
+  }
 }
 
 resource "aws_ecs_task_definition" "part" {

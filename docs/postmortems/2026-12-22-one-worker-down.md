@@ -1,10 +1,10 @@
 # Breaking DocMind on Stratum, one part at a time
 
-**Dates**: 2026-12-22 and 2026-12-23. **System**: [DocMind on Stratum](../../system/README.md). **Raw results**: [system/results](../../system/results).
+**Dates**: 2026-12-22 to 2026-12-24. **System**: [DocMind on Stratum](../../system/README.md). **Raw results**: [system/results](../../system/results).
 
-I connected DocMind to Stratum, wrote down what the system should achieve, and then broke one part at a time under steady load. With one worker down, the first version answered 85% of the questions, and with the gateway down 23%. The current version answers all of them in the same tests on the same machines. While the database or both workers are gone nobody gets an answer, and 95% of people are told so within 0.2 seconds.
+I connected DocMind to Stratum, wrote down what the system should achieve, and then broke one part at a time under steady load. With one worker down, the first version answered 85% of the questions, and with the gateway down 23%. The current version answers all of them in the same tests on the same machines. With [a larger model on two GPUs](#with-a-larger-model-on-two-gpus) it answered 3,546 of 3,547. While the database or both workers are gone nobody gets an answer, and 95% of people are told so within 0.2 seconds.
 
-These are planned tests on one machine. No real users were involved.
+These are planned tests, each on a single machine. No real users were involved.
 
 In this one, one of the two workers froze for 45 seconds. Each line is one question, from the moment it was asked to the moment it ended. Pink ones got no answer. The higher the pile, the more questions were open at once.
 
@@ -139,6 +139,47 @@ On one machine I also raised the rate step by step, five minutes each. Both vers
 
 Two things had to change before a real model worked at all. My first run used a 30 second limit, and one answer of ten arrived in time. Then I found that each model server started four threads while sharing four cores with the other. In a trial with two cores and four threads each, none of seven questions finished within 110 seconds. With two threads each, all four trial questions finished in under 30 seconds.
 
+## With a larger model on two GPUs
+
+Then each worker got a T4 GPU and Qwen2.5 7B, on a free machine from Kaggle. The test program and the targets stayed the same. A worker writes up to four answers at once here, and an answer takes 1.5 to 11 seconds when nothing else is going on. Every question was new, so a worker always had to read its passages first. Each fault lasted seven minutes at 0.21 questions a second, which one GPU can carry alone, and ran twice with different arrival times. Where one worker was broken, it was the one that gets a little more than half of the questions. Overload offered 1.8 a second for two minutes. Questions are added up over the two runs, and times are from the worse one.
+
+| Fault | Answered | Refused | Failed | p95 | Longest |
+| --- | --- | --- | --- | --- | --- |
+| Worker stopped | 196 of 196 | 0 | 0 | 29.1 s | 42.0 s |
+| Worker frozen | 196 of 196 | 0 | 0 | 32.4 s | 50.8 s |
+| Worker about five times slower | 196 of 196 | 0 | 0 | 47.4 s | 87.9 s |
+| Model process frozen | 196 of 196 | 0 | 0 | 27.7 s | 58.5 s |
+| Gateway stopped | 195 of 196 | 0 | 1 | 18.7 s | 24.9 s |
+| Gateway frozen | 196 of 196 | 0 | 0 | 20.0 s | 28.9 s |
+| Both gateways and both workers restarted in turn | 196 of 196 | 0 | 0 | 16.9 s | 21.8 s |
+| Both workers stopped | 0 of 196 | 194 | 2 | | |
+| Overload | 183 of 433 | 250 | 0 | 50.6 s | 56.0 s |
+
+15 calls to a broken worker were lost, and the other worker answered all 15 questions. Two questions were being answered when both workers were killed at once, and failed. 95% of refusals came within 0.11 seconds, and the gateway added less than 25 ms to every answered request.
+
+An earlier session had repeated 12 questions, at 0.35 a second, and broken the worker with less to do. While one part was down, 2,175 of 2,175 were answered, 95% of them within 19.5 seconds in the worst run.
+
+**One question failed for a reason of its own.** It never reached DocMind, whose log has the other 2,853 of that session. The API closed a connection once it had been idle for five seconds, which is the default of its web server, Uvicorn. The test program sent the question over one after 4.99 seconds, just as it was closed. I repeated that with a small server: of 1,200 questions sent after about five idle seconds, 46 failed in the same way. A load balancer reuses connections too, and AWS names this as [a cause of its 502 errors](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-troubleshooting.html). The API now [keeps them for five minutes](https://github.com/ananyat6979-commits/DocMind/commit/3e16a644b9ea3152e6f0e210e8de0dbb1e347e4e), and with that setting none of 1,200 failed. I did not repeat the GPU test.
+
+**The first question of all had failed.** A worker counted as healthy once its model was loaded, which is enough on a processor. Ollama ships its GPU programs in a general form, and the graphics driver compiles them for the card when they are first used. Loading the model compiled one part. The first real question needed the rest, and for 54 seconds the GPU stood still while one processor core worked. The gateway heard nothing for 30 seconds and asked the other worker, which had to do the same. A worker can now be told to answer a long question before it counts as healthy. The first one on a new machine is then ready after 142 to 148 seconds, and the second after about 10, because it finds the compiled programs on the disk. I had fixed the same flaw in DocMind before: it said that it was ready before it had done any work.
+
+**The limit depends on how much the model writes.** I raised the rate step by step in two other sessions, three minutes each. Where the 12 questions repeat, nine of ten answers needed no reading, because a worker keeps the passages it has read. In the last column every question is new.
+
+| Rate | First session: answered, p95 | Second session | Second session, new questions |
+| --- | --- | --- | --- |
+| 0.4/s | 77 of 77, 9.8 s | 77 of 77, 14.4 s | 77 of 77, 21.0 s |
+| 0.6/s | 103 of 103, 14.2 s | 103 of 103, 17.6 s | 103 of 103, 28.5 s |
+| 0.8/s | 165 of 166, 23.0 s | 156 of 166, 26.6 s | 128 of 166, 45.6 s |
+| 1/s | 175 of 176, 20.8 s | not run, the ramp stops below 99% | not run |
+| 1.25/s | 204 of 237, 26.5 s | not run | not run |
+
+None failed, and the rest were refused. At their limit the two GPUs together write 100 to 115 tokens a second. An answer had 102 tokens on average in the first session and 131 in the second, where the model wrote a long answer to one of the 12 questions that it had given up on before. The prompt was the same except for the random IDs that the passages get when the library is loaded. For a new question a worker first reads about 1,400 tokens, which takes 1.4 seconds and slows down its other answers. The two GPUs then wrote a fifth less.
+
+Two things make these numbers look better than they are.
+
+- **Many answers are short.** 38% say that the documents do not contain the answer, which takes less than two seconds when nothing else is going on. Often that is wrong: six of the 12 questions of the first session got this reply, and for four of them the passages in the prompt hold the answer. [DocMind's own tests](https://github.com/ananyat6979-commits/DocMind/blob/main/docs/EVALUATION.md) had shown this habit before. There a 7B model gave up on 29% of the questions that had an answer.
+- **It is one machine again.** Both GPUs, the gateways, the database and the load generator share it.
+
 ## One hour of steady load
 
 At 8 questions a second, half of what the workers can do, all 28,728 questions were answered. Half of them took 0.58 seconds or less, and 99% took 0.79 or less. From the fifth minute to the last, the memory of DocMind's API stayed at 2.3 GB and the gateway's went from 19 to 23 MB. PostgreSQL's grew from 114 to 224 MB and hardly at all after 45 minutes.
@@ -152,7 +193,8 @@ At 8 questions a second, half of what the workers can do, all 28,728 questions w
 - The workers of known speed hold a slot for a fixed time and run no model. DocMind's real embedding model, database and quote checks did run.
 - Questions arrived at random times whether or not earlier ones had finished, and waits count from the planned arrival.
 - The difference between machines is large. At 16 questions a second the first version's p95 was 10 seconds on one and 21 on another, which is why both versions are compared on the same one.
-- Restart times, disk waits, times to the first word and memory are in [log-lines.txt](../../system/results/log-lines.txt). The hour of steady load ran the current version only.
+- The GPU tests ran on Kaggle: two Tesla T4, 4 virtual cores of an Intel Xeon at 2.0 GHz and 33.7 GB of memory, with Ollama 0.40.25 and the 4-bit version of Qwen2.5 7B. [The notebook](../../system/two_gpus.ipynb) installs and runs everything. The first session, at `0543b7c`, repeated its questions. The second, at `899177b`, measured the limit again, also with new questions. The third, at `d6547ce`, gave the table of faults. DocMind was the same.
+- Restart times, disk waits, times to the first word and memory are in [log-lines.txt](../../system/results/log-lines.txt), and those of the GPU tests in [a file of their own](../../system/results/two-gpus/log-lines.txt). The hour of steady load ran the current version only.
 
 ## What this does not show
 
@@ -163,6 +205,6 @@ At 8 questions a second, half of what the workers can do, all 28,728 questions w
 
 ## Next
 
-- Run it with a larger model on two GPUs.
 - Move an answer that comes far too slowly to the other worker.
+- Find out why the larger model so often says that the documents do not contain the answer.
 - Run it on a cloud, with two copies of the API behind a load balancer and a database with a standby.

@@ -1,0 +1,134 @@
+{
+  "environment": {
+    "measured_at": "2026-12-23T21:49:14+00:00",
+    "stratum_commit": "0543b7c4cf5b",
+    "docmind_source": "https://github.com/ananyat6979-commits/DocMind.git#60818dc1e92bcf28871bf91a5401f18340c46cfc",
+    "docmind_test_mode": false,
+    "mode": "model",
+    "model": "qwen2.5:7b",
+    "worker_command": null,
+    "worker_environment": {
+      "OLLAMA_MODELS": "/models",
+      "MODEL": "qwen2.5:7b",
+      "OLLAMA_CONTEXT_LENGTH": "8192",
+      "OLLAMA_NUM_PARALLEL": "4",
+      "OLLAMA_KEEP_ALIVE": "-1",
+      "LLAMA_ARG_THREADS": "2"
+    },
+    "gateway_environment": {
+      "STRATUM_BIND_ADDRESS": "127.0.0.1",
+      "STRATUM_WORKER_0_URL": "http://127.0.0.1:9000",
+      "STRATUM_WORKER_1_URL": "http://127.0.0.1:9001",
+      "STRATUM_MAX_IN_FLIGHT": "4",
+      "STRATUM_MAX_WAITING": "8",
+      "STRATUM_STALL_SECONDS": "30",
+      "STRATUM_EVENT_LOG_PATH": "/tmp/system/data/gateway-data/events.redb",
+      "STRATUM_EVENT_LOG_MAX_EVENTS": "1000000",
+      "RUST_LOG": "warn,stratum_gateway=info",
+      "STRATUM_NODE_ID": "gateway-0"
+    },
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 4,
+    "memory_gb": 33.7,
+    "platform": "Linux-6.18.67+-x86_64-with-glibc2.39",
+    "runner": null,
+    "note": "the load generator, every service and both workers share this one machine"
+  },
+  "capacity_per_second": 1.0,
+  "faults": [
+    {
+      "fault": "workers_stopped",
+      "seed": 7,
+      "rate_per_second": 0.35,
+      "phase_seconds": [
+        60.0,
+        420.0,
+        120.0
+      ],
+      "recovery_seconds": 1.9,
+      "before": {
+        "offered": 25,
+        "answered": 25,
+        "refused": 0,
+        "failed": 0,
+        "answered_share_of_accepted": 1.0,
+        "answer_seconds": {
+          "p50": 6.247,
+          "p95": 18.897,
+          "p99": 25.927
+        },
+        "refusal_seconds_p95": null,
+        "failure_seconds_p95": null,
+        "statuses": {
+          "200": 25
+        },
+        "drafts": {
+          "found_nothing": 12,
+          "held": 1,
+          "quoted": 12
+        }
+      },
+      "during": {
+        "offered": 161,
+        "answered": 1,
+        "refused": 159,
+        "failed": 1,
+        "answered_share_of_accepted": 0.5,
+        "answer_seconds": {
+          "p50": 6.623,
+          "p95": 6.623,
+          "p99": 6.623
+        },
+        "refusal_seconds_p95": 0.099,
+        "failure_seconds_p95": 0.562,
+        "statuses": {
+          "200": 1,
+          "503": 160
+        },
+        "drafts": {
+          "quoted": 1
+        }
+      },
+      "after": {
+        "offered": 33,
+        "answered": 32,
+        "refused": 1,
+        "failed": 0,
+        "answered_share_of_accepted": 1.0,
+        "answer_seconds": {
+          "p50": 3.407,
+          "p95": 11.841,
+          "p99": 12.496
+        },
+        "refusal_seconds_p95": 0.117,
+        "failure_seconds_p95": null,
+        "statuses": {
+          "200": 32,
+          "503": 1
+        },
+        "drafts": {
+          "found_nothing": 15,
+          "quoted": 17
+        }
+      },
+      "gateway_during": {
+        "within_25_ms": null,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 unreachable": 6,
+          "worker-1 unreachable": 6
+        }
+      },
+      "gateway_whole_test": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 36,
+          "worker-0 unreachable": 6,
+          "worker-1 completed": 22,
+          "worker-1 unreachable": 6
+        }
+      }
+    }
+  ]
+}

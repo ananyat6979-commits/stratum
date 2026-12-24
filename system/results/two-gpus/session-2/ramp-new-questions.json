@@ -1,0 +1,261 @@
+{
+  "environment": {
+    "measured_at": "2026-12-24T00:53:45+00:00",
+    "stratum_commit": "899177b8480c",
+    "docmind_source": "https://github.com/ananyat6979-commits/DocMind.git#60818dc1e92bcf28871bf91a5401f18340c46cfc",
+    "docmind_test_mode": false,
+    "mode": "model",
+    "model": "qwen2.5:7b",
+    "worker_command": null,
+    "worker_environment": {
+      "OLLAMA_MODELS": "/models",
+      "MODEL": "qwen2.5:7b",
+      "OLLAMA_CONTEXT_LENGTH": "8192",
+      "OLLAMA_NUM_PARALLEL": "4",
+      "OLLAMA_KEEP_ALIVE": "-1",
+      "LLAMA_ARG_THREADS": "2"
+    },
+    "gateway_environment": {
+      "STRATUM_BIND_ADDRESS": "127.0.0.1",
+      "STRATUM_WORKER_0_URL": "http://127.0.0.1:9000",
+      "STRATUM_WORKER_1_URL": "http://127.0.0.1:9001",
+      "STRATUM_MAX_IN_FLIGHT": "4",
+      "STRATUM_MAX_WAITING": "8",
+      "STRATUM_STALL_SECONDS": "30",
+      "STRATUM_EVENT_LOG_PATH": "/tmp/system/data/gateway-data/events.redb",
+      "STRATUM_EVENT_LOG_MAX_EVENTS": "1000000",
+      "RUST_LOG": "warn,stratum_gateway=info",
+      "STRATUM_NODE_ID": "gateway-0"
+    },
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 4,
+    "memory_gb": 33.7,
+    "platform": "Linux-6.18.67+-x86_64-with-glibc2.39",
+    "runner": null,
+    "note": "the load generator, every service and both workers share this one machine"
+  },
+  "seconds_per_step": 180.0,
+  "new_questions": true,
+  "highest_rate_held": 0.6,
+  "limit_reached": true,
+  "steps": [
+    {
+      "rate_per_second": 0.1,
+      "offered": 18,
+      "answered": 18,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 6.012,
+        "p95": 18.309,
+        "p99": 18.309
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 18
+      },
+      "drafts": {
+        "found_nothing": 6,
+        "held": 1,
+        "quoted": 11
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 9,
+          "worker-1 completed": 9
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.2,
+      "offered": 33,
+      "answered": 33,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 9.706,
+        "p95": 17.888,
+        "p99": 19.809
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 33
+      },
+      "drafts": {
+        "found_nothing": 8,
+        "held": 6,
+        "quoted": 19
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 18,
+          "worker-1 completed": 15
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.3,
+      "offered": 50,
+      "answered": 50,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 5.421,
+        "p95": 17.031,
+        "p99": 23.463
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 50
+      },
+      "drafts": {
+        "found_nothing": 22,
+        "held": 5,
+        "quoted": 23
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 25,
+          "worker-1 completed": 25
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.4,
+      "offered": 77,
+      "answered": 77,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 10.739,
+        "p95": 21.038,
+        "p99": 24.476
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 77
+      },
+      "drafts": {
+        "found_nothing": 24,
+        "held": 7,
+        "quoted": 46
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 43,
+          "worker-1 completed": 34
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.5,
+      "offered": 83,
+      "answered": 83,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 14.728,
+        "p95": 28.924,
+        "p99": 33.736
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 83
+      },
+      "drafts": {
+        "found_nothing": 24,
+        "held": 9,
+        "quoted": 50
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 45,
+          "worker-1 completed": 38
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.6,
+      "offered": 103,
+      "answered": 103,
+      "refused": 0,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 11.611,
+        "p95": 28.53,
+        "p99": 33.575
+      },
+      "refusal_seconds_p95": null,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 103
+      },
+      "drafts": {
+        "found_nothing": 42,
+        "held": 21,
+        "quoted": 40
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 58,
+          "worker-1 completed": 45
+        }
+      }
+    },
+    {
+      "rate_per_second": 0.8,
+      "offered": 166,
+      "answered": 128,
+      "refused": 38,
+      "failed": 0,
+      "answered_share_of_accepted": 1.0,
+      "answer_seconds": {
+        "p50": 26.961,
+        "p95": 45.57,
+        "p99": 49.204
+      },
+      "refusal_seconds_p95": 0.016,
+      "failure_seconds_p95": null,
+      "statuses": {
+        "200": 128,
+        "503": 38
+      },
+      "drafts": {
+        "found_nothing": 46,
+        "held": 15,
+        "quoted": 67
+      },
+      "gateway": {
+        "within_25_ms": 1.0,
+        "decisions_within_25_ms": 1.0,
+        "worker_calls": {
+          "worker-0 completed": 65,
+          "worker-1 completed": 63
+        }
+      }
+    }
+  ]
+}

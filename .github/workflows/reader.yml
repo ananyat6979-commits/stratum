@@ -1,4 +1,4 @@
-name: Reader quality, both steps, temporary
+name: Reader quality, both steps with numbered passages, temporary
 on: {push: {branches: [tmp-ci-reader]}}
 permissions: {contents: read}
 jobs:
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: {repository: ananyat6979-commits/DocMind, ref: 82a28165becc31255212466eef732c56819e1733, path: docmind}
+        with: {repository: ananyat6979-commits/DocMind, ref: 559889ff9dfdfdcae336a12859abd02c49d4fef6, path: docmind}
       - uses: astral-sh/setup-uv@v3
       - name: Start the model
         run: |
@@ -27,9 +27,9 @@ jobs:
       - name: Ask
         run: >
           uv run --no-project --python 3.11 --with numpy --with httpx --with regex --with python-dotenv --with lingua-language-detector==2.1.1
-          docmind/scripts/reader_quality.py ask questions.json both-${{ matrix.part }}.json
-          --url http://127.0.0.1:11434 --model qwen2.5:7b --name both
+          docmind/scripts/reader_quality.py ask questions.json numbered-${{ matrix.part }}.json
+          --url http://127.0.0.1:11434 --model qwen2.5:7b --name numbered
           --prompt prompts/${{ matrix.prompt }}.txt --part ${{ matrix.part }}/20
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: "both-${{ matrix.part }}", path: "both-*.json"}
+        with: {name: "numbered-${{ matrix.part }}", path: "numbered-*.json"}

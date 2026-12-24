@@ -5,8 +5,10 @@ apiVersion: kind.x-k8s.io/v1alpha4
 name: stratum
 nodes:
   - role: control-plane
+    image: &kubernetes kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
   - &machine
     role: worker
+    image: *kubernetes
     # One folder of this computer, as if it was a drive in the network
     extraMounts: [{hostPath: /tmp/stratum-uploads, containerPath: /uploads}]
   - *machine

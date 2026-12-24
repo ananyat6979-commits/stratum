@@ -1,0 +1,84 @@
+name: Kubernetes
+
+# Starts the system on Kubernetes: three machines, each one a container on GitHub's
+# computer. While questions arrive, it stops one copy of each part and rolls out a new
+# version. A missed service target fails the check. Started by hand from the Actions tab,
+# it also takes whole machines away, and then answers with a real model.
+on:
+  pull_request:
+    branches: [main]
+    paths: ["system/**", "!system/aws/**", "crates/**", "protos/**", ".github/workflows/kubernetes.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    name: Start it and break it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+      - &uv
+        uses: astral-sh/setup-uv@v3
+      - &start
+        name: Start the system
+        run: system/kubernetes/start.sh stand-in
+      - name: Break it under load
+        run: |
+          uv run system/kubernetes/faults.py --rates 8 --step-seconds 30 --out result.json \
+            --only worker_stopped gateway_stopped api_copy_stopped new_version | tee -a "$GITHUB_STEP_SUMMARY"
+          uv run system/bench.py check result.json
+      - &state
+        name: Show what Kubernetes says
+        if: always()
+        run: |
+          kubectl get nodes
+          kubectl --namespace stratum get pods --output wide
+          kubectl --namespace stratum get events --sort-by .lastTimestamp | tail -60
+          kubectl --namespace stratum logs --all-containers --prefix --max-log-requests 20 --tail 30 --selector app
+
+  measure:
+    if: github.event_name != 'pull_request'
+    name: Measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - *uv
+      - *start
+      - name: Raise the load, then break each part and each kind of machine
+        run: >
+          uv run system/kubernetes/faults.py --rates 4 8 12 16 20 --step-seconds 40
+          --out stand-in.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - *state
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: stand-in, path: "*.json"}
+
+  model:
+    if: github.event_name != 'pull_request'
+    name: Answer with a real model
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - *checkout
+      - *uv
+      - name: Start the system
+        run: system/kubernetes/start.sh
+      - name: Raise the load
+        env: {VARIANT: base}
+        run: >
+          uv run system/kubernetes/faults.py --rates 0.02 0.04 --step-seconds 300 --only
+          --out model.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - *state
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: model, path: "*.json"}

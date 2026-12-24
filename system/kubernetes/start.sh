@@ -14,13 +14,18 @@ worker=$([ "$variant" = base ] && echo model || echo "$variant")
 echo "1/5 Building the images"
 docker compose --file ../compose.yml build --quiet gateway-0 api
 docker build --quiet --tag "$worker:system" --target "$worker" --file ../worker.Dockerfile .. > /dev/null
+# The release test rolls out the same images under a new name.
+images=()
+for image in docmind stratum-gateway "$worker"; do
+    docker tag "$image:system" "$image:next"
+    images+=("$image:system" "$image:next")
+done
 
 echo "2/5 Starting the machines"
 mkdir -p /tmp/stratum-uploads && chmod 777 /tmp/stratum-uploads
 kind create cluster --config kind/cluster.yaml --wait 2m
 machines=$(kubectl get nodes --selector '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[*].metadata.name}')
-kind load docker-image --name stratum --nodes "${machines// /,}" \
-    docmind:system stratum-gateway:system "$worker:system"
+kind load docker-image --name stratum --nodes "${machines// /,}" "${images[@]}"
 # Does what a cloud's load balancer does: it has an address of its own, outside of the machines.
 docker run --detach --name stratum-load-balancer --network kind --restart unless-stopped \
     --volume /var/run/docker.sock:/var/run/docker.sock \

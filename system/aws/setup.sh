@@ -53,6 +53,9 @@ aws iam put-role-policy --role-name stratum-tasks --policy-name secrets --policy
     "Resource": "arn:aws:ssm:'"$region:$account"':parameter/stratum/*"}]}'
 
 echo "3/3 Making one role for GitHub"
+# GitHub's proof names a repository made since July 2026 with its numbers, an older one without.
+subjects=$(curl -sSf "https://api.github.com/repos/$repository" | jq -c '(.full_name / "/") as [$owner, $name]
+    | ["repo:\($owner)/\($name)", "repo:\($owner)@\(.owner.id)/\($name)@\(.id)"] | map(. + ":environment:aws")')
 aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$github" > /dev/null 2>&1 \
     || aws iam create-open-id-connect-provider --client-id-list sts.amazonaws.com \
         --url https://token.actions.githubusercontent.com > /dev/null
@@ -60,7 +63,7 @@ role stratum-github '{"Version": "2012-10-17", "Statement": [{
     "Effect": "Allow", "Action": "sts:AssumeRoleWithWebIdentity", "Principal": {"Federated": "'"$github"'"},
     "Condition": {"StringEquals": {
         "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-        "token.actions.githubusercontent.com:sub": "repo:'"$repository"':environment:aws"}}}]}'
+        "token.actions.githubusercontent.com:sub": '"$subjects"'}}}]}'
 aws iam update-role --role-name stratum-github --max-session-duration 14400
 aws iam put-role-policy --role-name stratum-github --policy-name system --policy-document '{
     "Version": "2012-10-17", "Statement": [

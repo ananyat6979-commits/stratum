@@ -1,0 +1,31 @@
+{
+ "pairs": 40,
+ "round_robin_mean_ms": 856.763241703713,
+ "semantic_mean_ms": 663.5576213853858,
+ "difference_ms": -193.20562031832733,
+ "difference_ci_ms": [
+  -218.51977436335463,
+  -167.89146627330004
+ ],
+ "p_value": 3.32854704486613e-18,
+ "relative_difference": -0.22550643038108054,
+ "relative_bootstrap_ci": [
+  -0.25130932956259155,
+  -0.20005038813743986
+ ],
+ "secondary": {
+  "round_robin": {
+   "p95_ms": 1974.1284124999995,
+   "cached_share": 0.4008313763595875,
+   "failed": 0.0,
+   "requests": 299.575
+  },
+  "semantic": {
+   "p95_ms": 1715.9899837499997,
+   "cached_share": 0.7154778727845821,
+   "failed": 0.0,
+   "requests": 299.575
+  }
+ },
+ "underpowered": false
+}

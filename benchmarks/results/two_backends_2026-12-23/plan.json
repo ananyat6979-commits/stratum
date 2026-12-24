@@ -1,0 +1,13 @@
+{
+ "calibration": {
+  "cold_capacity_rps": 3.9971548891044,
+  "rate_rps": 2.3982929334626397
+ },
+ "pilot_sd_ms": 48.36151370264946,
+ "planning_sd_ms": 70.65483849410282,
+ "smallest_effect_ms": 82.30786623013601,
+ "pairs_needed": 10,
+ "pairs": 10,
+ "underpowered": false,
+ "estimated_hours": 1.0
+}

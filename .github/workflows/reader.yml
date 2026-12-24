@@ -27,9 +27,7 @@ jobs:
       - name: Ask
         run: >
           uv run --no-project --python 3.11 --with numpy --with httpx --with regex --with python-dotenv --with lingua-language-detector==2.1.1
-          docmind/scripts/reader_quality.py ask questions.json ${{ matrix.prompt }}-${{ matrix.part }}.json
-          --url http://127.0.0.1:11434 --model qwen2.5:7b --name ${{ matrix.prompt }}
-          --prompt prompts/${{ matrix.prompt }}.txt --part ${{ matrix.part }}/10
+          raw.py questions.json ${{ matrix.prompt }} ${{ matrix.part }} 10 ${{ matrix.prompt }}-${{ matrix.part }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: "${{ matrix.prompt }}-${{ matrix.part }}", path: "${{ matrix.prompt }}-*.json"}

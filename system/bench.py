@@ -42,7 +42,7 @@ import httpx
 HERE = Path(__file__).resolve().parent
 API = "http://127.0.0.1:8000"
 GATEWAYS = ("http://127.0.0.1:8080", "http://127.0.0.1:8081")
-WORKER_1 = "http://127.0.0.1:9001"
+WORKER_0 = "http://127.0.0.1:9000"
 HEADERS = {"X-API-Key": "local-demo-key"}
 CLIENT_TIMEOUT_SECONDS = 200.0  # longer than any query deadline used here
 SETTLE_TIMEOUT_SECONDS = 180.0
@@ -266,7 +266,8 @@ async def ramp(rates: list[float], seconds: float, new: bool = False) -> dict[st
 
 
 class Faults:
-    """Each fault has a way to cause it and a way to end it."""
+    """Each fault has a way to cause it and a way to end it. Those that hit one worker
+    hit the first, which gets more questions: a gateway prefers it when both are free."""
 
     def __init__(self, compose: list[str], mode: str) -> None:
         self.compose = compose
@@ -286,14 +287,14 @@ class Faults:
     def speed(self, seconds: float) -> Callable[[], Awaitable[None]]:
         async def change() -> None:
             async with httpx.AsyncClient(trust_env=False) as client:
-                reply = await client.post(f"{WORKER_1}/control", json={"seconds": seconds})
+                reply = await client.post(f"{WORKER_0}/control", json={"seconds": seconds})
                 reply.raise_for_status()
 
         return change
 
     def cpus(self, count: float) -> Callable[[], Awaitable[None]]:
         async def change() -> None:
-            worker = await asyncio.to_thread(output, *self.compose, "ps", "-q", "worker-1")
+            worker = await asyncio.to_thread(output, *self.compose, "ps", "-q", "worker-0")
             await self.docker("docker", "update", "--cpus", str(count), worker)
 
         return change
@@ -330,7 +331,7 @@ class Faults:
             hung = (self.speed(HUNG_SECONDS), self.speed(usual_seconds))
         else:
             slow = (self.cpus(0.2), self.cpus(os.cpu_count() or 1))
-            hung = (self.child("worker-1", "STOP"), self.child("worker-1", "CONT"))
+            hung = (self.child("worker-0", "STOP"), self.child("worker-0", "CONT"))
 
         async def nothing() -> None:
             """The API replaces a server process that died by itself, and a restart is over."""
@@ -338,12 +339,12 @@ class Faults:
         return {
             "rolling_restart": (self.restart_in_turn, nothing),
             "worker_stopped": (
-                self.service("kill", "worker-1"),
-                self.service("start", "worker-1"),
+                self.service("kill", "worker-0"),
+                self.service("start", "worker-0"),
             ),
             "worker_frozen": (
-                self.service("pause", "worker-1"),
-                self.service("unpause", "worker-1"),
+                self.service("pause", "worker-0"),
+                self.service("unpause", "worker-0"),
             ),
             "worker_slow": slow,
             "worker_hung": hung,
@@ -383,6 +384,7 @@ async def run_fault(
     phase_seconds: tuple[float, float, float],
     routes: int,
     seed: int,
+    new: bool = False,
 ) -> tuple[dict[str, Any], list[Row]]:
     before_s, during_s, _ = phase_seconds
     await settle(routes)
@@ -399,7 +401,7 @@ async def run_fault(
         await end()
 
     events = (Event(before_s, "caused", begin), Event(before_s + during_s, "ended", finish))
-    rows, times = await run_load(rate, sum(phase_seconds), seed, events)
+    rows, times = await run_load(rate, sum(phase_seconds), seed, events, new)
     ended = times["ended"]
     end_s = before_s + during_s
     phases = {
@@ -426,12 +428,17 @@ async def run_fault(
 
 
 async def run_overload(
-    rate: float, seconds: float, usual_load: tuple[float, float], routes: int, seed: int
+    rate: float,
+    seconds: float,
+    usual_load: tuple[float, float],
+    routes: int,
+    seed: int,
+    new: bool,
 ) -> tuple[dict[str, Any], list[Row]]:
     """Offer far more than the workers can do, then check normal service returns."""
     await settle(routes)
     before = scrape()
-    rows, _ = await run_load(rate, seconds, seed)
+    rows, _ = await run_load(rate, seconds, seed, new=new)
     report = {
         "fault": "overload",
         "seed": seed,
@@ -440,7 +447,7 @@ async def run_overload(
     }
     report["gateway_during"] = gateway_report(before, scrape())
     await settle(routes)
-    after, _ = await run_load(*usual_load, seed)
+    after, _ = await run_load(*usual_load, seed, new=new)
     return {**report, "after": summarize(after)}, rows
 
 
@@ -451,6 +458,7 @@ async def faults(
     seed: int,
     capacity: float,
     usual_seconds: float,
+    new: bool,
 ) -> tuple[dict[str, Any], dict[str, list[Row]]]:
     # One worker alone must be able to carry the load, or losing the other
     # would fail for lack of capacity and show nothing about the software.
@@ -466,15 +474,15 @@ async def faults(
         if name == "overload":
             overload_seconds = 30.0 if mode == "stand-in" else 120.0
             result, questions[name] = await run_overload(
-                round(3 * capacity, 3), overload_seconds, (rate, phases[1]), routes, seed
+                round(3 * capacity, 3), overload_seconds, (rate, phases[1]), routes, seed, new
             )
         else:
             result, questions[name] = await run_fault(
-                name, *found[name], rate, phases, routes, seed
+                name, *found[name], rate, phases, routes, seed, new
             )
         results.append(result)
         print(json.dumps(result), flush=True)
-    return {"capacity_per_second": capacity, "faults": results}, questions
+    return {"capacity_per_second": capacity, "new_questions": new, "faults": results}, questions
 
 
 def output(*arguments: str) -> str:
@@ -611,10 +619,10 @@ def main() -> None:
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--mode", choices=("stand-in", "model"), required=True)
     shared.add_argument("--out", type=Path, required=True)
+    shared.add_argument("--new-questions", action="store_true", help="never ask one twice")
     ramping = commands.add_parser("ramp", parents=[shared])
     ramping.add_argument("--rates", type=float, nargs="+", required=True)
     ramping.add_argument("--seconds", type=float, default=30)
-    ramping.add_argument("--new-questions", action="store_true", help="never ask one twice")
     breaking = commands.add_parser("faults", parents=[shared])
     breaking.add_argument("--capacity", type=float, required=True, help="answers per second")
     breaking.add_argument("--usual-seconds", type=float, default=0.5, help="stand-in speed")
@@ -638,7 +646,15 @@ def main() -> None:
         result = asyncio.run(ramp(args.rates, args.seconds, args.new_questions))
     else:
         result, questions = asyncio.run(
-            faults(compose, args.mode, args.only, args.seed, args.capacity, args.usual_seconds)
+            faults(
+                compose,
+                args.mode,
+                args.only,
+                args.seed,
+                args.capacity,
+                args.usual_seconds,
+                args.new_questions,
+            )
         )
         if args.questions:
             # When each one was asked, how long it took, and how it ended.

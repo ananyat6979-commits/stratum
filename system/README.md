@@ -53,7 +53,7 @@ uv run system/bench.py table  ramp.json faults.json
 uv run system/bench.py check  faults.json
 ```
 
-`ramp` raises the rate until fewer than 99% of questions are answered. It repeats 12 questions, so a model server soon has their passages in its cache. With `--new-questions` it has to read them every time. `check` exits with an error if a [service target](../docs/postmortems/2026-12-22-one-worker-down.md#results) was missed, and every pull request that touches this system has to pass it. `faults` sends a steady load that one worker can carry alone, then:
+`ramp` raises the rate until fewer than 99% of questions are answered. `check` exits with an error if a [service target](../docs/postmortems/2026-12-22-one-worker-down.md#results) was missed, and every pull request that touches this system has to pass it. `faults` sends a steady load that one worker can carry alone, then:
 
 | Fault | What is done |
 | --- | --- |
@@ -69,7 +69,9 @@ uv run system/bench.py check  faults.json
 | `telemetry_away` | The service that collects traces and metrics is killed |
 | `overload` | Three times the questions the workers can answer |
 
-Pick some with `--only`, and change when questions arrive with `--seed`. All of them take about 18 minutes. Given several result files, `table` adds their runs up. `--questions FILE` writes down every single question of a test.
+Where one worker is broken it is the first, which gets more of the questions. Pick some faults with `--only`, and change when questions arrive with `--seed`. All of them take about 18 minutes. Given several result files, `table` adds their runs up. `--questions FILE` writes down every single question of a test.
+
+Both commands repeat 12 questions, so a model server soon has the passages for them in its cache. With `--new-questions` it has to read them every time.
 
 Questions arrive at random times whether or not earlier ones have finished, and each wait is counted from the planned arrival. A test that waited for a reply before asking again would slow down with the system and hide the worst delays.
 

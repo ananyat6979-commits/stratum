@@ -1,0 +1,64 @@
+# Two gateways, each with its own name like the workers. DocMind uses the first and turns
+# to the second when it is lost, because each gateway counts only its own calls.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  clusterIP: None
+  selector: {app: gateway}
+  ports: [{port: 8080}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: gateway
+spec:
+  serviceName: gateway
+  replicas: 2
+  podManagementPolicy: Parallel
+  minReadySeconds: 10
+  selector:
+    matchLabels: {app: gateway}
+  template:
+    metadata:
+      labels: {app: gateway}
+    spec:
+      terminationGracePeriodSeconds: 180 # time to finish the answers in progress
+      containers:
+        - name: gateway
+          image: stratum-gateway:system
+          envFrom: [{configMapRef: {name: gateway}}]
+          env:
+            - {name: STRATUM_BIND_ADDRESS, value: 0.0.0.0}
+            - name: STRATUM_NODE_ID
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: STRATUM_WORKER_0_URL, value: "http://worker-0.worker:11434"}
+            - {name: STRATUM_WORKER_1_URL, value: "http://worker-1.worker:11434"}
+            - {name: STRATUM_EVENT_LOG_PATH, value: /data/events.redb}
+            - {name: STRATUM_EVENT_LOG_MAX_EVENTS, value: "1000000"}
+          ports: [{containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /health, port: 8080}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /health, port: 8080}
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            readOnlyRootFilesystem: true
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, emptyDir: {sizeLimit: 1Gi}}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: gateway}

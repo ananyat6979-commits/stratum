@@ -1,0 +1,121 @@
+# DocMind's API in two copies on two machines, behind a load balancer.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  type: LoadBalancer
+  # Only machines with a ready copy get questions. So the load balancer notices by itself
+  # when one is gone, long before Kubernetes does.
+  externalTrafficPolicy: Local
+  selector: {app: api}
+  ports: [{port: 80, targetPort: 8000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 2
+  minReadySeconds: 10
+  strategy:
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0} # a new copy starts before an old one stops
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      terminationGracePeriodSeconds: 200
+      securityContext: {runAsUser: 10001, fsGroup: 10001}
+      initContainers:
+        # Creates or updates the tables before a new version starts, with the
+        # administrator's password. The API itself never gets that one.
+        - name: tables
+          image: docmind:system
+          command: [python, scripts/migrate_postgres.py, --tenant, demo]
+          env:
+            - {name: DOCMIND_HOME, value: /tmp/docmind}
+            - name: ADMIN_PASSWORD
+              valueFrom: {secretKeyRef: {name: database-superuser, key: password}}
+            - name: DOCMIND_MIGRATION_DSN
+              value: postgresql://postgres:$(ADMIN_PASSWORD)@database-rw/docmind
+            - name: DOCMIND_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: docmind, key: database-password}}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext: &no-rights
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            readOnlyRootFilesystem: true
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      containers:
+        - name: api
+          image: docmind:system
+          command: [python, -m, docmind.api.server, --host, 0.0.0.0, --port, "8000"]
+          envFrom: [{configMapRef: {name: api}}]
+          env:
+            - name: DATABASE_PASSWORD
+              valueFrom: {secretKeyRef: {name: docmind, key: database-password}}
+            - name: DOCMIND_DATABASE_URL
+              value: postgresql://docmind_runtime:$(DATABASE_PASSWORD)@database-rw/docmind
+            - {name: DOCMIND_CREDENTIALS_FILE, value: /secrets/credentials.json}
+            - {name: DOCMIND_LLM_PROVIDER, value: gateway}
+            - {name: DOCMIND_GATEWAY_URL, value: "http://gateway-0.gateway:8080,http://gateway-1.gateway:8080"}
+            - {name: DOCMIND_GATEWAY_TOKEN, value: ia-docmind}
+            # The load tests send far more than one person would.
+            - {name: DOCMIND_REQUESTS_PER_MINUTE, value: "1000000"}
+            - {name: DOCMIND_REQUESTS_PER_IP_PER_MINUTE, value: "1000000"}
+            - {name: DOCMIND_USE_RERANKER, value: "0"}
+          ports: [{containerPort: 8000}]
+          # Loading the search models takes a while.
+          startupProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 2
+            failureThreshold: 90
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 2
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            timeoutSeconds: 10
+          # The load balancer needs a few seconds to notice that a copy is leaving. Until
+          # then the copy still takes questions.
+          lifecycle:
+            preStop: {sleep: {seconds: 15}}
+          resources:
+            requests: {cpu: 500m, memory: 1536Mi}
+            limits: {memory: 4Gi} # it takes 2 GB while it loads documents
+          securityContext: *no-rights
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: uploads, mountPath: /data}
+            - {name: credentials, mountPath: /secrets, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: uploads, persistentVolumeClaim: {claimName: uploads}}
+        - name: credentials
+          secret: {secretName: docmind, items: [{key: credentials.json, path: credentials.json}]}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: api}
+---
+# Uploaded files, on a drive that every machine reaches, because either copy may be asked
+# to read what the other one received.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: uploads
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: uploads
+  resources:
+    requests: {storage: 1Gi}

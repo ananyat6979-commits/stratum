@@ -91,7 +91,7 @@ jobs:
           aws ecr get-login-password | docker login --username AWS --password-stdin "${registry%/*}"
           docker compose --file system/compose.yml build --quiet gateway-0 api
           for target in model stand-in; do
-            docker build --quiet --tag "$target" --target "$target" --file system/aws/worker.Dockerfile system
+            docker build --quiet --tag "$target" --target "$target" --file system/worker.Dockerfile system
           done
           for image in gateway=stratum-gateway:system docmind=docmind:system model=model stand-in=stand-in; do
             for tag in "$TF_VAR_image_tag" "$NEXT_IMAGE_TAG"; do

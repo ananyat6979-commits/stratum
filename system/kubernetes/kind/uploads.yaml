@@ -1,0 +1,11 @@
+# The drive for uploaded files: a folder that all machines of cluster.yaml share. In a
+# cloud, a network drive of the provider takes its place.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: uploads
+spec:
+  storageClassName: uploads
+  accessModes: [ReadWriteMany]
+  capacity: {storage: 1Gi}
+  hostPath: {path: /uploads}

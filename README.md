@@ -17,7 +17,7 @@ I sent eight conversations through two workers, one request at a time and in ran
 
 Round-robin alternates workers, so a conversation often lands on one that has not seen it. The scored strategy, called `semantic` in the code, compares the start of each prompt with what every worker recently completed and prefers the longest match. It also counts unfinished requests and memory pressure.
 
-The workers here were stubs that return a fixed reply, so the figure shows where requests went and nothing about speed. A [separate run on two GPUs](benchmarks/results/two_backends_2026-12-23) measured speed: with long shared beginnings, the scored strategy cut mean latency by 22% against round robin, and with none it made no difference. [Rows](docs/figures/conversations.json) · [Script](benchmarks/harness/conversation_routing.py) · [Matching rule](docs/adr/ADR-013-prefix-block-matching.md)
+The workers here were stubs that return a fixed reply, so the figure shows where requests went and nothing about speed. A [separate run on two GPUs](benchmarks/results/two_backends_2026-12-23) measured speed: with long shared beginnings, the scored strategy cut mean latency by 22% against round robin, and with none it gained nothing. [Rows](docs/figures/conversations.json) · [Script](benchmarks/harness/conversation_routing.py) · [Matching rule](docs/adr/ADR-013-prefix-block-matching.md)
 
 ## Try it without a model
 
@@ -110,7 +110,7 @@ Over all tests with one of them down, the first version answered 85% of the ques
 
 I compared the two strategies over 11 days and 2,000 completed request pairs and detected no latency difference. The run cannot say whether cache-aware routing helps, because both workers appear to have shared one Ollama instance, and either choice would have reached the same cache. The saved checkpoint does not record worker addresses, so I cannot confirm that from the data. Another 2,088 pairs were skipped after failed requests. [Checkpoint](benchmarks/harness/phase2_full_run.json) · [Earlier analysis](docs/ENGINEERING_REVIEW.md#interpreting-the-cpu-experiment)
 
-The [replacement experiment](benchmarks/harness/two_backend.py) refuses to start unless the two workers have separate caches. On two T4 GPUs, with eight long shared beginnings, semantic routing cut mean latency by 22% against round robin (95% interval 18% to 26%, ten pairs of runs). With no shared beginnings there was no difference. The setup was chosen so that caching could matter. [Result and limits](benchmarks/results/two_backends_2026-12-23)
+The [replacement experiment](benchmarks/harness/two_backend.py) refuses to start unless the two workers have separate caches. On two T4 GPUs, with eight long shared beginnings, semantic routing cut mean latency by 22% against round robin (95% interval 18% to 26%, ten pairs of runs). A second run of 40 pairs on other GPUs measured 23% (20% to 25%). With no shared beginnings there was no gain. The setup was chosen so that caching could matter. [Result and limits](benchmarks/results/two_backends_2026-12-23)
 
 ## Run the tests
 

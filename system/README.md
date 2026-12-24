@@ -71,7 +71,7 @@ uv run system/bench.py check  faults.json
 
 Where one worker is broken it is the first, which gets more of the questions. Pick some faults with `--only`, and change when questions arrive with `--seed`. All of them take about 18 minutes. Given several result files, `table` adds their runs up. `--questions FILE` writes down every single question of a test.
 
-Both commands repeat 12 questions, so a model server soon has the passages for them in its cache. With `--new-questions` it has to read them every time.
+`ramp` and `faults` repeat 12 questions, so a model server soon has the passages for them in its cache. With `--new-questions` it has to read them every time.
 
 Questions arrive at random times whether or not earlier ones have finished, and each wait is counted from the planned arrival. A test that waited for a reply before asking again would slow down with the system and hide the worst delays.
 

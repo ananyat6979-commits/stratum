@@ -72,7 +72,7 @@ On Windows, or with a real Ollama worker, follow the [setup guide](docs/runbooks
   <img src="docs/figures/worker-frozen-light.svg" alt="Every question of one test as a line from the moment it was asked to the moment it ended. First version: 194 of 247 answered during the fault, with up to 71 open at once. Now: 246 of 246 answered, with up to 15 open at once." width="100%">
 </picture>
 
-Over all tests with one of them down, the first version answered 85% of the questions, and the current one answers all of them. The [failure report](docs/postmortems/2026-12-22-one-worker-down.md) has the measurements, what broke and what I changed. [Rows](docs/figures/worker-frozen.json)
+Over all tests with one of them down, the first version answered 85% of the questions, and the current one answers all of them. It also did so with a model of 7 billion parameters on two GPUs. The [failure report](docs/postmortems/2026-12-22-one-worker-down.md) has the measurements, what broke and what I changed. [Rows](docs/figures/worker-frozen.json)
 
 ## What is in the repository
 

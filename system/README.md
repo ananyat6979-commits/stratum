@@ -77,7 +77,7 @@ The same measurement runs on GitHub's machines from the [System workflow](../.gi
 
 ## Run it on GPUs
 
-[two_gpus.ipynb](two_gpus.ipynb) runs the same tests on Kaggle's free machine with two T4 GPUs. Each worker has its own, with a model of 7 billion parameters. Docker cannot run there, so [without_docker.py](without_docker.py) starts the services of `compose.yml` as plain processes, which only that machine can reach. No result has been recorded yet.
+[two_gpus.ipynb](two_gpus.ipynb) runs the same tests on Kaggle's free machine with two T4 GPUs. Each worker has its own, with a model of 7 billion parameters. Docker cannot run there, so [without_docker.py](without_docker.py) starts the services of `compose.yml` as plain processes, which only that machine can reach. The report has [the results](../docs/postmortems/2026-12-22-one-worker-down.md#with-a-larger-model-on-two-gpus).
 
 ## Update it
 

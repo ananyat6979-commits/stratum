@@ -98,7 +98,11 @@ def draft_kind(reply: dict[str, Any]) -> str:
     return "found_nothing" if reply["abstained"] else "quoted"
 
 
-async def ask(client: httpx.AsyncClient, question: str, at: float, start: float) -> Row:
+async def ask(
+    client: httpx.AsyncClient, question: str, at: float, start: float, new: bool = False
+) -> Row:
+    if new:  # with its time in it, no worker can have read this prompt before
+        question = f"{question} ({start + at:.3f})"
     await asyncio.sleep(max(0.0, start + at - time.monotonic()))
     draft = ""
     try:
@@ -116,7 +120,7 @@ async def ask(client: httpx.AsyncClient, question: str, at: float, start: float)
 
 
 async def run_load(
-    rate: float, seconds: float, seed: int, events: tuple[Event, ...] = ()
+    rate: float, seconds: float, seed: int, events: tuple[Event, ...] = (), new: bool = False
 ) -> tuple[list[Row], dict[str, float]]:
     """Send questions, and run each event at its time. Returns when events finished."""
     rng = random.Random(seed)
@@ -138,7 +142,9 @@ async def run_load(
             finished[event.name] = time.monotonic() - start
 
         rows, _ = await asyncio.gather(
-            asyncio.gather(*(ask(client, rng.choice(QUESTIONS), at, start) for at in arrivals)),
+            asyncio.gather(
+                *(ask(client, rng.choice(QUESTIONS), at, start, new) for at in arrivals)
+            ),
             asyncio.gather(*(run_event(event) for event in events)),
         )
     return rows, finished
@@ -230,7 +236,7 @@ async def settle(routes: int) -> None:
     raise SystemExit(f"the system did not settle within {SETTLE_TIMEOUT_SECONDS:.0f} s")
 
 
-async def ramp(rates: list[float], seconds: float) -> dict[str, Any]:
+async def ramp(rates: list[float], seconds: float, new: bool = False) -> dict[str, Any]:
     """Raise the rate until fewer than 99% of all questions are answered."""
     await run_load(rates[0], 5, seed=0)  # warm up, not measured
     routes = len(gauge("stratum_worker_routable"))
@@ -238,7 +244,7 @@ async def ramp(rates: list[float], seconds: float) -> dict[str, Any]:
     for number, rate in enumerate(rates, start=1):
         await settle(routes)
         before = scrape()
-        rows, _ = await run_load(rate, seconds, seed=number)
+        rows, _ = await run_load(rate, seconds, seed=number, new=new)
         step = {"rate_per_second": rate, **summarize(rows)}
         step["gateway"] = gateway_report(before, scrape())
         steps.append(step)
@@ -252,6 +258,7 @@ async def ramp(rates: list[float], seconds: float) -> dict[str, Any]:
     ]
     return {
         "seconds_per_step": seconds,
+        "new_questions": new,
         "highest_rate_held": max(held, default=None),
         "limit_reached": len(held) < len(steps),
         "steps": steps,
@@ -607,6 +614,7 @@ def main() -> None:
     ramping = commands.add_parser("ramp", parents=[shared])
     ramping.add_argument("--rates", type=float, nargs="+", required=True)
     ramping.add_argument("--seconds", type=float, default=30)
+    ramping.add_argument("--new-questions", action="store_true", help="never ask one twice")
     breaking = commands.add_parser("faults", parents=[shared])
     breaking.add_argument("--capacity", type=float, required=True, help="answers per second")
     breaking.add_argument("--usual-seconds", type=float, default=0.5, help="stand-in speed")
@@ -627,7 +635,7 @@ def main() -> None:
         compose += ["-f", str(HERE / "compose.stand-in.yml")]
     described = environment(compose, args.mode)
     if args.command == "ramp":
-        result = asyncio.run(ramp(args.rates, args.seconds))
+        result = asyncio.run(ramp(args.rates, args.seconds, args.new_questions))
     else:
         result, questions = asyncio.run(
             faults(compose, args.mode, args.only, args.seed, args.capacity, args.usual_seconds)

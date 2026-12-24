@@ -1,0 +1,177 @@
+name: AWS
+
+# Creates the system in AWS, breaks it under load, asks a real model a few questions and
+# deletes everything again. It starts only by hand, from the Actions tab, after the setup
+# in system/aws/README.md. No password is stored: GitHub proves to AWS which repository
+# is asking, and gets rights for four hours at most.
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to do. Whatever is left running costs money.
+        type: choice
+        options: [everything, all but the deletion, only the deletion]
+      standby:
+        description: Keep a second copy of the database in another zone
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws
+
+jobs:
+  run:
+    name: Create it and break it
+    if: inputs.task != 'only the deletion'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 230
+    environment: aws
+    permissions: &permissions
+      contents: read
+      id-token: write
+    env: &settings
+      TF_IN_AUTOMATION: true
+      TF_INPUT: false
+      TF_CLI_ARGS: -no-color
+      TF_VAR_database_standby: ${{ inputs.standby }}
+      TF_VAR_image_tag: ${{ github.sha }}
+      TF_VAR_stand_in: true
+      NEXT_IMAGE_TAG: ${{ github.sha }}-next
+    defaults: &defaults
+      run:
+        shell: bash
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+
+      - &terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - &read
+        name: Read what setup.sh printed
+        env:
+          AWS: ${{ secrets.AWS }}
+        run: |
+          jq -r '.role, .bucket | "::add-mask::\(.)"' <<< "$AWS"
+          jq -r '{ROLE: .role, REGION: .region, BUCKET: .bucket}
+            | to_entries[] | "\(.key)=\(.value)"' <<< "$AWS" >> "$GITHUB_ENV"
+
+      - &sign_in
+        name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ env.ROLE }}
+          aws-region: ${{ env.REGION }}
+          role-duration-seconds: 14400
+          mask-aws-account-id: true
+
+      - &init
+        name: Fetch Terraform's records
+        run: >
+          terraform -chdir=system/aws init
+          -backend-config=bucket="$BUCKET" -backend-config=region="$REGION"
+
+      - name: Build the images and store them
+        run: |
+          registry=$(aws ecr describe-repositories --repository-names stratum \
+            --query 'repositories[0].repositoryUri' --output text)
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${registry%/*}"
+          docker compose --file system/compose.yml build --quiet gateway-0 api
+          for target in model stand-in; do
+            docker build --quiet --tag "$target" --target "$target" --file system/aws/worker.Dockerfile system
+          done
+          for image in gateway=stratum-gateway:system docmind=docmind:system model=model stand-in=stand-in; do
+            for tag in "$TF_VAR_image_tag" "$NEXT_IMAGE_TAG"; do
+              docker tag "${image#*=}" "$registry:${image%%=*}-$tag"
+              docker push --quiet "$registry:${image%%=*}-$tag"
+            done
+          done
+
+      - name: Create everything
+        working-directory: system/aws
+        run: |
+          terraform apply -auto-approve
+          key=$(terraform output -raw api_key)
+          echo "::add-mask::$key"
+          # The system's own certificate, next to those that everybody trusts.
+          { cat /etc/ssl/certs/ca-certificates.crt; terraform output -raw certificate; } > "$RUNNER_TEMP/trusted.pem"
+          {
+            echo "API_KEY=$key"
+            echo "API_URL=$(terraform output -raw api_url)"
+            echo "SSL_CERT_FILE=$RUNNER_TEMP/trusted.pem"
+            echo "SETUP=$(terraform output -json setup | jq -c)"
+          } >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v3
+
+      - name: Load the library
+        run: DOCMIND_API_URL=$API_URL DOCMIND_KEY=$API_KEY python3 system/load_library.py docs
+
+      - name: Break it under load
+        run: >
+          uv run system/aws/faults.py --rates 2 4 6 8 10 12 --step-seconds 40
+          --out stand-in.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep what AWS says happened
+        run: |
+          aws ecs describe-services --cluster stratum --query 'services[].events[]' \
+            --services worker-0 worker-1 gateway-0 gateway-1 api > events-containers.json
+          aws rds describe-events --source-type db-instance --source-identifier stratum \
+            --duration 240 --query Events > events-database.json
+
+      - name: Use a real model
+        env:
+          TF_VAR_stand_in: false
+        run: |
+          terraform -chdir=system/aws apply -auto-approve
+          echo "SETUP=$(terraform -chdir=system/aws output -json setup | jq -c)" >> "$GITHUB_ENV"
+          curl --silent --show-error --fail-with-body --max-time 200 "$API_URL/query" --header "X-API-Key: $API_KEY" \
+            --json '{"question": "Why was redb chosen over LMDB for the event log?"}' | jq .
+
+      - name: Raise the load on the real model
+        run: >
+          uv run system/aws/faults.py --rates 0.04 0.08 0.12 --step-seconds 300 --only
+          --out model.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results
+          path: "*.json"
+
+      - name: Show logs
+        if: failure()
+        run: |
+          aws ecs describe-services --cluster stratum --services worker-0 worker-1 gateway-0 gateway-1 api \
+            --query 'services[].events[:8].message[]' --output text | tr '\t' '\n' || true
+          stopped=$(aws ecs list-tasks --cluster stratum --desired-status STOPPED --query taskArns --output text)
+          [ -z "$stopped" ] || aws ecs describe-tasks --cluster stratum --tasks $stopped \
+            --query 'tasks[].[group, stoppedReason, containers[0].reason]' --output text
+          aws logs tail stratum --since 1h --format short | tail -n 200
+
+  # A job of its own, so that it also runs when the one above fails, is cancelled or
+  # takes too long.
+  delete:
+    name: Delete everything
+    needs: run
+    if: always() && inputs.task != 'all but the deletion'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: aws
+    permissions: *permissions
+    env: *settings
+    defaults: *defaults
+    steps:
+      - *checkout
+      - *terraform
+      - *read
+      - *sign_in
+      - *init
+      - name: Delete everything
+        run: terraform -chdir=system/aws destroy -auto-approve

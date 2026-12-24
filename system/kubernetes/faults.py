@@ -6,7 +6,7 @@
 
     uv run system/kubernetes/faults.py --rates 4 8 12 16 20 --step-seconds 40 --out faults.json
 
-It works on the cluster that start.sh makes, where each machine is a container.
+It works on the machines that start.sh makes, which are containers, and on Google's.
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -24,8 +26,10 @@ sys.path.insert(0, str(HERE.parent))
 import bench  # noqa: E402
 from cluster_test import Action, Fault, main, run  # noqa: E402
 
+VARIANT = HERE / os.environ.get("VARIANT", "stand-in")
 KUBECTL = ("kubectl", "--namespace", "stratum")
 MAIN_DATABASE = "cnpg.io/instanceRole=primary"
+GOOGLE = ("gcloud", "compute", "instances") if os.environ.get("CLOUD") == "google" else ()
 
 
 async def kubectl(*arguments: str) -> str:
@@ -63,9 +67,9 @@ def stop(selector: str) -> Action:
 
 async def roll_out() -> None:
     """What a release does: every part gets a new version, all at the same time."""
-    files = await run("kubectl", "kustomize", str(HERE / os.environ.get("VARIANT", "stand-in")))
+    files = await run("kubectl", "kustomize", str(VARIANT))
     release = Path("/tmp/release.yaml")
-    release.write_text(files.replace(":system", ":next"))
+    release.write_text(re.sub(r"( image: \S+)", r"\1-next", files))
     await kubectl("apply", "-f", str(release))
 
 
@@ -89,10 +93,15 @@ class Machine:
 
     async def lose(self) -> None:
         await self.choose()
-        await run("docker", "kill", self.name)
+        if GOOGLE:  # makes another one by itself
+            zone = get("node", self.name)["metadata"]["labels"]["topology.kubernetes.io/zone"]
+            await run(*GOOGLE, "delete", self.name, "--zone", zone, "--quiet")
+        else:
+            await run("docker", "kill", self.name)
 
     async def give_back(self) -> None:
-        await run("docker", "start", self.name)
+        if not GOOGLE:
+            await run("docker", "start", self.name)
 
     async def empty(self) -> None:
         """What one does before an update of the machine itself."""
@@ -124,24 +133,29 @@ FAULTS = {
 
 
 def setup() -> dict[str, Any]:
-    nodes = get("nodes")["items"]
+    nodes = get("nodes", "--selector", "!node-role.kubernetes.io/control-plane")["items"]
     images = {
         status["image"].split("/")[-1]
         for pod in get("pods")["items"]
         for status in pod["status"].get("containerStatuses", [])
     }
-    return {
+    found = {
         "kubernetes": nodes[0]["status"]["nodeInfo"]["kubeletVersion"],
-        "machines": len(nodes) - 1,
         "images": sorted(images),
-        "cpu_count": os.cpu_count(),
-        "note": "the machines are containers on one computer, which also sends the questions",
+        "machines": [node["status"]["capacity"]["cpu"] + " CPUs" for node in nodes],
     }
+    if not GOOGLE:
+        found["note"] = "the machines are containers that share the CPUs of one computer"
+    return found
 
 
 if __name__ == "__main__":
-    address = get("service", "api")["status"]["loadBalancer"]["ingress"][0]["ip"]
     key = base64.b64decode(get("secret", "docmind")["data"]["api-key"]).decode()
-    bench.API = f"http://{address}"
     bench.HEADERS = {"X-API-Key": key}
+    if GOOGLE:
+        bench.API = os.environ["API_URL"]
+        bench.TLS = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+    else:
+        address = get("service", "api")["status"]["loadBalancer"]["ingress"][0]["ip"]
+        bench.API = f"http://{address}"
     main(FAULTS, everything_runs, setup())

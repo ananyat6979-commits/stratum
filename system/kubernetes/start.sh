@@ -17,8 +17,8 @@ docker build --quiet --tag "$worker:system" --target "$worker" --file ../worker.
 # The release test rolls out the same images under a new name.
 images=()
 for image in docmind stratum-gateway "$worker"; do
-    docker tag "$image:system" "$image:next"
-    images+=("$image:system" "$image:next")
+    docker tag "$image:system" "$image:system-next"
+    images+=("$image:system" "$image:system-next")
 done
 
 echo "2/5 Starting the machines"

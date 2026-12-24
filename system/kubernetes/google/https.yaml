@@ -1,0 +1,61 @@
+# The public address. Google's load balancer asks every copy of the API itself whether it
+# is well, and sends a question straight to it.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: api
+spec:
+  gatewayClassName: gke-l7-global-external-managed
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: certificate}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api
+spec:
+  parentRefs: [{name: api}]
+  rules:
+    - backendRefs: [{name: api, port: 80}]
+---
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: api
+spec:
+  targetRef: {group: "", kind: Service, name: api}
+  default:
+    checkIntervalSec: 2
+    timeoutSec: 2
+    healthyThreshold: 1
+    unhealthyThreshold: 2
+    config:
+      type: HTTP
+      httpHealthCheck: {requestPath: /health}
+---
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata:
+  name: api
+spec:
+  targetRef: {group: "", kind: Service, name: api}
+  default:
+    timeoutSec: 200 # longer than any question may take
+    connectionDraining: {drainingTimeoutSec: 200}
+---
+# On Google's machines the names of the parts are looked up on the machine itself.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: names-on-the-machine
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [{ipBlock: {cidr: 169.254.20.10/32}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53}]

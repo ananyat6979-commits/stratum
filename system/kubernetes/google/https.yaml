@@ -6,6 +6,7 @@ metadata:
   name: api
 spec:
   gatewayClassName: gke-l7-global-external-managed
+  addresses: [{type: NamedAddress, value: stratum}]
   listeners:
     - name: https
       protocol: HTTPS

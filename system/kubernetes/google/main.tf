@@ -45,6 +45,11 @@ resource "google_compute_router_nat" "main" {
   source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
 }
 
+# The public address, kept when the load balancer changes
+resource "google_compute_global_address" "main" { name = "stratum" }
+
+output "address" { value = google_compute_global_address.main.address }
+
 data "google_compute_zones" "all" {}
 
 resource "google_container_cluster" "main" {

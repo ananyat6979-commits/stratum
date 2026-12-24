@@ -69,11 +69,17 @@ uv run system/bench.py check  faults.json
 | `telemetry_away` | The service that collects traces and metrics is killed |
 | `overload` | Three times the questions the workers can answer |
 
-Pick some with `--only`, and change when questions arrive with `--seed`. All of them take about 18 minutes. Given several result files, `table` adds their runs up. `--questions FILE` writes down every single question of a test.
+Where one worker is broken it is the first, which gets more of the questions. Pick some faults with `--only`, and change when questions arrive with `--seed`. All of them take about 18 minutes. Given several result files, `table` adds their runs up. `--questions FILE` writes down every single question of a test.
+
+`ramp` and `faults` repeat 12 questions, so a model server soon has the passages for them in its cache. With `--new-questions` it has to read them every time.
 
 Questions arrive at random times whether or not earlier ones have finished, and each wait is counted from the planned arrival. A test that waited for a reply before asking again would slow down with the system and hide the worst delays.
 
 The same measurement runs on GitHub's machines from the [System workflow](../.github/workflows/system.yml), under "Run workflow".
+
+## Run it on GPUs
+
+[two_gpus.ipynb](two_gpus.ipynb) runs the same tests on Kaggle's free machine with two T4 GPUs. Each worker has its own, with a model of 7 billion parameters. Docker cannot run there, so [without_docker.py](without_docker.py) starts the services of `compose.yml` as plain processes, which only that machine can reach. The report has [the results](../docs/postmortems/2026-12-22-one-worker-down.md#with-a-larger-model-on-two-gpus).
 
 ## Update it
 
@@ -99,6 +105,7 @@ Restart one part at a time, and wait until it is healthy before the next one.
 | `WORKER_QUEUE` | 2, or 12 with stand-ins | Questions per worker that may wait in the gateway before it refuses |
 | `STALL_SECONDS` | 50, or 3 with stand-ins | A worker with unfinished calls that sends no part of an answer for this long is taken out of service. Must exceed the longest time to a first word |
 | `ACTIVE_QUERIES` | 4, or 16 with stand-ins | Questions each of DocMind's two server processes works on before it refuses |
+| `WARM_UP` | empty | A question that each worker answers before it counts as healthy. On a GPU, give it one as long as a real question: the driver compiles the GPU programs during the first answer, which took about a minute on a T4 after the model had been loaded |
 | `WORKER_THREADS` | 2 | Threads per model server. More than its cores makes it nearly stop |
 | `WORKER_0_CPUS`, `WORKER_1_CPUS` | `0,1` and `2,3` | Cores of each model server |
 | `QUERY_TIMEOUT_SECONDS` | 170, or 30 with stand-ins | Longest a question may take |

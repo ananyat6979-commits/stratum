@@ -1,0 +1,146 @@
+[
+  {
+    "question": "Why was redb chosen over LMDB for the event log?",
+    "seconds": 5.3,
+    "answer": "The event log's access patterns (append-only writes, sequential scan, range scan by timestamp) are a perfect fit for redb's table abstraction.",
+    "quoted_from": [
+      "ADR-005-redb-over-lmdb.md"
+    ],
+    "passages_from": [
+      "ADR-005-redb-over-lmdb.md",
+      "ADR-012-load-range-native-scan.md",
+      "RFC-001-causal-observability.md"
+    ]
+  },
+  {
+    "question": "What does the gateway sign to make a replay key?",
+    "seconds": 1.8,
+    "answer": "Not found in the selected documents. The system may have missed relevant information.",
+    "quoted_from": [],
+    "passages_from": [
+      "ADR-003-replay-key-signed-from-raw-bytes.md",
+      "ADR-015-two-gateways-chosen-by-the-client.md",
+      "ADR-014-failover-and-worker-probes.md",
+      "RFC-001-causal-observability.md"
+    ]
+  },
+  {
+    "question": "Why is protox used instead of protobuf-src?",
+    "seconds": 7.8,
+    "answer": "protox was chosen over protobuf-src because compiling protoc from C++ source via CMake and abseil-cpp failed in the project's MSVC environment.",
+    "quoted_from": [
+      "ADR-001-protox-over-protobuf-src.md"
+    ],
+    "passages_from": [
+      "gateway-dev-setup.md",
+      "ADR-001-protox-over-protobuf-src.md"
+    ]
+  },
+  {
+    "question": "How does the registry refresh a stale worker?",
+    "seconds": 1.7,
+    "answer": "Not found in the selected documents. The system may have missed relevant information.",
+    "quoted_from": [],
+    "passages_from": [
+      "ENGINEERING_REVIEW.md",
+      "ADR-011-worker-registry-staleness-refresh.md",
+      "ADR-014-failover-and-worker-probes.md",
+      "2026-12-22-one-worker-down.md"
+    ]
+  },
+  {
+    "question": "What happens when scraping a worker fails?",
+    "seconds": 4.3,
+    "answer": "When scraping a worker fails, it returns `None`, an explicit, distinct signal that the fetch itself did not succeed.",
+    "quoted_from": [
+      "ADR-010-fail-open-scrape-failure.md"
+    ],
+    "passages_from": [
+      "ADR-010-fail-open-scrape-failure.md",
+      "ADR-014-failover-and-worker-probes.md",
+      "ENGINEERING_REVIEW.md"
+    ]
+  },
+  {
+    "question": "How are prompt prefixes matched in blocks?",
+    "seconds": 7.5,
+    "answer": "Split each prompt into 64-byte blocks. Identify a block by a hash of the prompt from its first byte to the end of that block.",
+    "quoted_from": [
+      "ADR-013-prefix-block-matching.md"
+    ],
+    "passages_from": [
+      "ADR-013-prefix-block-matching.md",
+      "ADR-009-cache-hit-prob-local-computation.md",
+      "ADR-007-kv-pressure-prediction-horizon.md"
+    ]
+  },
+  {
+    "question": "Why is the cache hit probability computed locally?",
+    "seconds": 6.0,
+    "answer": "`cache_hit_prob` is computed locally and synchronously inside `stratum-router`, by a Rust port of the original Python prototype.",
+    "quoted_from": [
+      "ADR-009-cache-hit-prob-local-computation.md"
+    ],
+    "passages_from": [
+      "ADR-009-cache-hit-prob-local-computation.md",
+      "SCOPE.md"
+    ]
+  },
+  {
+    "question": "What is the prediction horizon for memory pressure?",
+    "seconds": 1.9,
+    "answer": "Not found in the selected documents. The system may have missed relevant information.",
+    "quoted_from": [],
+    "passages_from": [
+      "ADR-007-kv-pressure-prediction-horizon.md",
+      "SCOPE.md",
+      "ADR-008-ivf-pq-upgrade-path.md"
+    ]
+  },
+  {
+    "question": "Why are the internal and wire service classes separate types?",
+    "seconds": 6.6,
+    "answer": "To separate internal priority-queue ordering from wire numbering and allow independent evolution of internal logic and wire format.",
+    "quoted_from": [
+      "ADR-002-internal-vs-proto-sla-class-separation.md"
+    ],
+    "passages_from": [
+      "ADR-002-internal-vs-proto-sla-class-separation.md",
+      "ADR-016-requests-wait-in-the-gateway.md"
+    ]
+  },
+  {
+    "question": "Which components are deferred and out of scope?",
+    "seconds": 1.7,
+    "answer": "Not found in the selected documents. The system may have missed relevant information.",
+    "quoted_from": [],
+    "passages_from": [
+      "SCOPE.md",
+      "RFC-001-causal-observability.md",
+      "ADR-004-tracing-before-otlp.md"
+    ]
+  },
+  {
+    "question": "How much memory did streaming the event log save?",
+    "seconds": 1.7,
+    "answer": "Not found in the selected documents. The system may have missed relevant information.",
+    "quoted_from": [],
+    "passages_from": [
+      "ADR-012-load-range-native-scan.md",
+      "RFC-001-causal-observability.md",
+      "ADR-005-redb-over-lmdb.md",
+      "ENGINEERING_REVIEW.md"
+    ]
+  },
+  {
+    "question": "How is the gateway set up for development?",
+    "seconds": 1.5,
+    "answer": "Not found in the selected documents. The system may have missed relevant information.",
+    "quoted_from": [],
+    "passages_from": [
+      "SCOPE.md",
+      "ADR-014-failover-and-worker-probes.md",
+      "ADR-016-requests-wait-in-the-gateway.md"
+    ]
+  }
+]

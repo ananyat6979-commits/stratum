@@ -33,10 +33,11 @@ x-worker: &worker
   depends_on:
     model: {condition: service_completed_successfully}
   healthcheck:
-    # Loads the model too, so that the first question does not wait for it.
-    test: [CMD-SHELL, 'ollama ps | grep -q "$$MODEL" || ollama run "$$MODEL" ""']
+    # Loads the model too, so that the first question does not wait for it. On a GPU that
+    # is not enough, so a worker can be told to answer WARM_UP before it counts as healthy.
+    test: [CMD-SHELL, 'ollama ps | grep -q "$$MODEL" || ollama run "$$MODEL" "${WARM_UP:-}"']
     interval: 5s
-    timeout: 2m
+    timeout: 5m
     retries: 20
 
 x-gateway: &gateway

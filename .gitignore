@@ -12,6 +12,9 @@ __pycache__/
 # Go
 vendor/
 
+# Terraform
+.terraform/
+
 # OS
 .DS_Store
 Thumbs.db

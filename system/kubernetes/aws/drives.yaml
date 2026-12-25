@@ -1,0 +1,9 @@
+# A drive for each copy of the database, in the zone of its machine
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: drives
+  annotations: {storageclass.kubernetes.io/is-default-class: "true"}
+provisioner: ebs.csi.aws.com
+parameters: {type: gp3, encrypted: "true"}
+volumeBindingMode: WaitForFirstConsumer

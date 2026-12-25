@@ -1,0 +1,17 @@
+# What is different in AWS. Terraform makes the load balancer, so Kubernetes must not make
+# one of its own. It opens two ports on every machine instead: one for the questions, and
+# one that says whether a ready copy of the API runs there. The workflow adds this to the
+# system and names the images.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources: [drives.yaml]
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: api
+      spec:
+        loadBalancerClass: terraform
+        healthCheckNodePort: 30081
+        ports: [{port: 80, targetPort: 8000, nodePort: 30080}]

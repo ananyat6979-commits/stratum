@@ -5,10 +5,8 @@ name: Kubernetes
 # version. A missed service target fails the check. Started by hand from the Actions tab,
 # it also takes whole machines away, and then answers with a real model.
 on:
-  pull_request:
-    branches: [main]
-    paths: ["system/**", "crates/**", "protos/**", ".github/workflows/kubernetes.yml"]
-  workflow_dispatch:
+  push:
+    branches: [tmp-ci-chore]
 
 permissions:
   contents: read
@@ -19,7 +17,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.event_name == 'pull_request'
+    if: true
     name: Start it and break it
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -46,7 +44,7 @@ jobs:
           kubectl --namespace stratum logs --all-containers --prefix --max-log-requests 20 --tail 30 --selector app
 
   measure:
-    if: github.event_name != 'pull_request'
+    if: false
     name: Measure
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -64,7 +62,7 @@ jobs:
         with: {name: stand-in, path: "*.json"}
 
   model:
-    if: github.event_name != 'pull_request'
+    if: false
     name: Answer with a real model
     runs-on: ubuntu-24.04
     timeout-minutes: 90

@@ -1,0 +1,31 @@
+# The system with two workers that take half a second per answer and run no model. This
+# shows the limits of the system instead of those of a model on a CPU.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: stratum
+resources: [../base]
+images: [{name: model, newName: stand-in}]
+configMapGenerator:
+  - name: gateway
+    behavior: merge
+    literals: [STRATUM_MAX_IN_FLIGHT=4, STRATUM_MAX_WAITING=12, STRATUM_STALL_SECONDS=3]
+  - name: api
+    behavior: merge
+    literals: [DOCMIND_QUERY_TIMEOUT_SECONDS=30, DOCMIND_MAX_ACTIVE_QUERIES=16]
+patches:
+  - patch: |
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: worker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: worker
+                readinessProbe:
+                  exec: null
+                  httpGet: {path: /api/version, port: 11434}
+                resources:
+                  requests: {cpu: 50m, memory: 32Mi}
+                  limits: {memory: 256Mi}

@@ -1,0 +1,56 @@
+# Two model servers. The gateways find each one by its own name, worker-0.worker and
+# worker-1.worker. An update replaces one at a time.
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker
+spec:
+  clusterIP: None
+  selector: {app: worker}
+  ports: [{port: 11434}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: worker
+spec:
+  serviceName: worker
+  replicas: 2
+  podManagementPolicy: Parallel
+  minReadySeconds: 10 # so that the gateways use the new one before the next one stops
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      containers:
+        - name: worker
+          image: model:system
+          env:
+            # A question plus five passages does not fit the 4096 token default safely.
+            - {name: OLLAMA_CONTEXT_LENGTH, value: "8192"}
+            - {name: OLLAMA_NUM_PARALLEL, value: "1"}
+            - {name: OLLAMA_KEEP_ALIVE, value: "-1"}
+            - {name: LLAMA_ARG_THREADS, value: "2"}
+          ports: [{containerPort: 11434}]
+          readinessProbe:
+            exec: {command: [sh, -c, "ollama ps | grep -q $MODEL"]}
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /api/version, port: 11434}
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {cpu: "2", memory: 2Gi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: worker
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: worker}

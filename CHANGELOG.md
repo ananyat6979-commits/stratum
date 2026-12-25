@@ -37,6 +37,7 @@ Stratum has no tagged release yet. Entries are grouped by date.
 - Metrics for the time to choose a worker and log the choice, for the time to a first token, and for the length of the line.
 - A two-backend routing experiment with a pilot, a fixed sample size, and a Kaggle notebook for two T4 GPUs. The [results of two runs](benchmarks/results/two_backends_2026-12-23) are included.
 - A Kaggle notebook that runs `system/` and its tests with a 7B model on two T4 GPUs, without Docker.
+- `system/kubernetes/`: the same system on three machines, with a second copy of every part, and tests that take a part or a whole machine away or roll out a new version while questions arrive.
 - `WARM_UP` in `system/`, a question that a model server answers before it counts as healthy. The first answer on a GPU can take a minute.
 - `STRATUM_PREFIX_BLOCKS` sets how many prompt blocks the router remembers per worker.
 - A limit on unfinished requests per worker, `STRATUM_MAX_IN_FLIGHT`.

@@ -15,7 +15,7 @@ x-docmind: &docmind
   logging: *logging
   image: ${DOCMIND_IMAGE:-docmind:system}
   build:
-    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#3e16a644b9ea3152e6f0e210e8de0dbb1e347e4e}
+    context: ${DOCMIND_SOURCE:-https://github.com/ananyat6979-commits/DocMind.git#1ffdd6d653945e4e642aa4bac7aa9b936c4ecf62}
 
 x-worker: &worker
   image: ollama/ollama:0.40.25

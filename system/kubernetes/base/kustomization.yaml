@@ -1,0 +1,44 @@
+# The whole system, with a real model. ../start.sh starts it, and ../README.md explains it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: stratum
+resources: [access.yaml, database.yaml, worker.yaml, gateway.yaml, api.yaml]
+
+# The same settings as in ../../compose.yml. A change of one restarts what uses it.
+configMapGenerator:
+  - name: gateway
+    literals: [STRATUM_MAX_IN_FLIGHT=1, STRATUM_MAX_WAITING=2, STRATUM_STALL_SECONDS=50]
+  - name: api
+    literals:
+      - DOCMIND_LLM_MODEL=qwen2.5:0.5b
+      - DOCMIND_QUERY_TIMEOUT_SECONDS=170
+      - DOCMIND_MAX_ACTIVE_QUERIES=4
+
+patches:
+  # For the workers, the gateways and the API alike
+  - target: {kind: Deployment|StatefulSet}
+    patch: |
+      apiVersion: apps/v1
+      kind: any
+      metadata:
+        name: any
+      spec:
+        template:
+          spec:
+            automountServiceAccountToken: false
+            enableServiceLinks: false
+            securityContext:
+              runAsNonRoot: true
+              seccompProfile: {type: RuntimeDefault}
+            # Two copies of the same version never share a machine.
+            topologySpreadConstraints:
+              - topologyKey: kubernetes.io/hostname
+                maxSkew: 1
+                whenUnsatisfiable: DoNotSchedule
+                nodeTaintsPolicy: Honor
+                labelSelector: {}
+                matchLabelKeys: [app, pod-template-hash]
+            # Once a machine counts as lost, start replacements after 10 seconds, not 300.
+            tolerations:
+              - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 10}
+              - {key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 10}

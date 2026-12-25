@@ -1,0 +1,81 @@
+# Who may do what. The namespace refuses programs that run as root or ask for rights over
+# their machine, and the policies below say who may connect to whom. All else is blocked.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: stratum
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nothing-but-names
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api
+spec:
+  podSelector: {matchLabels: {app: api}}
+  ingress:
+    - ports: [{port: 8000}] # from anywhere, through the load balancer
+  egress:
+    - to: [{podSelector: {matchLabels: {app: gateway}}}]
+      ports: [{port: 8080}]
+    - to: [{podSelector: {matchLabels: {cnpg.io/cluster: database}}}]
+      ports: [{port: 5432}]
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway
+spec:
+  podSelector: {matchLabels: {app: gateway}}
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: api}}}]
+      ports: [{port: 8080}]
+  egress:
+    - to: [{podSelector: {matchLabels: {app: worker}}}]
+      ports: [{port: 11434}]
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker
+spec:
+  podSelector: {matchLabels: {app: worker}}
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: gateway}}}]
+      ports: [{port: 11434}]
+---
+# The copies of the database talk to each other, to the operator that watches over them,
+# and to Kubernetes itself, where the main one holds its lease.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: database
+spec:
+  podSelector: {matchLabels: {cnpg.io/cluster: database}}
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: api}}
+        - podSelector: {matchLabels: {cnpg.io/cluster: database}}
+      ports: [{port: 5432}]
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}}]
+      ports: [{port: 5432}, {port: 8000}]
+    - from: [{podSelector: {matchLabels: {cnpg.io/cluster: database}}}]
+      ports: [{port: 8000}]
+  egress:
+    - to: [{podSelector: {matchLabels: {cnpg.io/cluster: database}}}]
+      ports: [{port: 5432}, {port: 8000}]
+    - ports: [{port: 443}, {port: 6443}]
+  policyTypes: [Ingress, Egress]

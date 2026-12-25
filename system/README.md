@@ -81,6 +81,10 @@ The same measurement runs on GitHub's machines from the [System workflow](../.gi
 
 [two_gpus.ipynb](two_gpus.ipynb) runs the same tests on Kaggle's free machine with two T4 GPUs. Each worker has its own, with a model of 7 billion parameters. Docker cannot run there, so [without_docker.py](without_docker.py) starts the services of `compose.yml` as plain processes, which only that machine can reach. The report has [the results](../docs/postmortems/2026-12-22-one-worker-down.md#with-a-larger-model-on-two-gpus).
 
+## Run it on several machines
+
+[kubernetes](kubernetes/README.md) has the same system on Kubernetes: three machines, two copies of every part and three of the database. The tests there also take a whole machine away, or roll out a new version, while questions arrive.
+
 ## Update it
 
 Restart one part at a time, and wait until it is healthy before the next one.
@@ -113,7 +117,7 @@ Restart one part at a time, and wait until it is healthy before the next one.
 
 ## Limits
 
-- Everything runs on one machine, so losing the machine stops the system.
+- Everything runs on one machine, so losing the machine stops the system. [On Kubernetes](kubernetes/README.md) it does not.
 - DocMind's API and the database have no second copy. While one of them is away, questions are refused or fail.
 - Docker restarts a process that stops, but not one that hangs. A frozen gateway is only bypassed until someone restarts it.
 - The keys and passwords in these files are public, and the ports listen on loopback only. Do not expose them.

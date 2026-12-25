@@ -1,0 +1,23 @@
+# PostgreSQL in three copies, each on a machine of its own. A write counts only when two of
+# them have it. When the main one is lost, the operator (CloudNativePG) makes another one
+# the main one, and database-rw leads to it.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: database
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:17.12-standard-trixie # has pgvector
+  bootstrap:
+    initdb:
+      database: docmind
+      # The operator lets only its own user in. DocMind makes one of its own, with a password.
+      postInitApplicationSQL: [GRANT CONNECT ON DATABASE docmind TO PUBLIC]
+  enableSuperuserAccess: true # only the step that creates the tables gets it, see api.yaml
+  storage: {size: 1Gi}
+  affinity: {podAntiAffinityType: required}
+  postgresql:
+    synchronous: {method: any, number: 1, failoverQuorum: true}
+  resources:
+    requests: {cpu: 200m, memory: 256Mi}
+    limits: {memory: 1Gi}

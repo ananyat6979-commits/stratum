@@ -4,6 +4,46 @@ Stratum is a gateway that sits in front of Ollama-compatible LLM workers and pic
 
 [Architecture](ARCHITECTURE.md) · [Engineering review](docs/ENGINEERING_REVIEW.md) · [Scope](docs/SCOPE.md) · [Decision records](docs/adr) · [CI](https://github.com/ananyat6979-commits/Stratum/actions/workflows/ci.yml)
 
+## In simple words
+
+Picture a café with two cooks and one waiter. The cooks are copies of an AI model, and each can only handle a few orders at a time. The waiter decides who gets the next one. Stratum is the waiter.
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/figures/cafe-small.svg">
+  <img width="100%" src="docs/figures/cafe.svg" alt="A comic about a café, in three pictures. Before, a cook walks out, and 30 of 748 orders are lost. Before, a cook falls asleep at the stove while the waiter thinks everything looks fine, and 157 of 749 orders are lost. Now the waiter asks the cooks if they are awake and gives the order to the one who is, and none of 744 orders are lost, either way.">
+</picture>
+</p>
+
+**A frozen server was five times worse than a stopped one.** A cook who walks out is easy to notice, because the orders start coming back. A cook who falls asleep still takes every order and never finishes one. So now Stratum asks every server every two seconds whether it's awake, and moves the questions of one that isn't. In the same tests it lost none. If both are out, nobody gets an answer, but people are told right away.
+
+These tests ran on one machine, with stand-ins for the models. Later I repeated them with a real model of 7 billion parameters on two GPUs. With one part at a time stopped, frozen or slowed down, 3,546 of 3,547 questions were answered. Then I put the whole system on Kubernetes, which spreads it over several machines, so I could switch off an entire machine. That lost 24 of 2,062 questions. When it was the machine with the main database, nearly all questions were turned down until a copy took over, which took up to 80 seconds. My three machines were containers on one computer, with stand-ins for the models. I haven't run it in a real cloud yet. [Failure tests](docs/postmortems/2026-12-22-one-worker-down.md) · [Kubernetes tests](system/kubernetes)
+
+### How it works, step by step
+
+An app sends its questions to Stratum, and Stratum decides which server answers each one. A program that stands in between like this is called a gateway. The steps describe the setup in [`system/`](system). The code and the rest of this page call the servers workers.
+
+1. The question joins one line inside Stratum, oldest first. A server only gets what it can start right away, so if it breaks, only the few questions it was working on have to start over. When the line is full, new questions are turned down at once and told when to try again. [Decision record](docs/adr/ADR-016-requests-wait-in-the-gateway.md)
+2. Stratum works out how long the question would wait at each server. It counts the answers that server still has to finish, adds this one, and multiplies by how slow the server has been lately. The shortest wait wins. When I made one server ten times slower, it finished 7 answers and the other one 729. [Code](crates/stratum-router/src/worker_registry.rs)
+3. The choice and the reason for it are saved to a log on disk. No answer leaves before that's done, so I can look up which server wrote it, even after a crash. [Decision record](docs/adr/ADR-017-answers-wait-for-the-log.md)
+4. Every two seconds, Stratum asks each server for a sign of life. If one is silent twice in a row, or stops sending words for too long, its questions start over at the other server. This is called failover. A question gets two tries at most, because more would pile extra work onto a system that's already in trouble. [Decision record](docs/adr/ADR-014-failover-and-worker-probes.md)
+5. The answer goes back once it's complete. There are two copies of Stratum too, and the app switches to the second if the first one stops. [Decision record](docs/adr/ADR-015-two-gateways-chosen-by-the-client.md)
+
+There's another way to pick a server. A model keeps what it has just read in memory, and can skip it when the next question starts the same way. So Stratum can also remember which openings each server has read, in blocks of 64 bytes, and prefer the server with the longest match. [The next section](#two-ways-to-pick-a-worker) compares that with simply taking turns.
+
+The gateway and the log are written in Rust, with Axum and a small database called redb. The gateway adds less than 25 milliseconds to 95% of the questions. A Go program reads the log, and the load tests are in Python. Ollama runs the models, Docker Compose starts everything with one command, and Grafana shows how long each step took. On every change to the system, GitHub starts it on one machine and on Kubernetes, breaks parts of it, and fails the check if too many questions get lost.
+
+Here are the same five steps in the café.
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/figures/cafe-path-small.svg">
+  <img width="100%" src="docs/figures/cafe-path.svg" alt="The five steps of Stratum, drawn as a café. One: people join one line, oldest first, and when it is full the next person is told at once when to come back. Two: the waiter picks the cook who will be free first, and a spare waiter stands ready. Three: the choice is written into a book before any answer leaves. Four: one cook falls asleep, and the order moves to the other one. Every two seconds the cooks are asked if they are awake. Five: the finished order goes out to the person who asked.">
+</picture>
+</p>
+
+The rest of this page goes into detail. To start it yourself, go to [Try it without a model](#try-it-without-a-model).
+
 ## Two ways to pick a worker
 
 I sent eight conversations through two workers, one request at a time and in random order. Each row is a conversation and each square is one of its turns.
